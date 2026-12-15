@@ -39,7 +39,7 @@ different and much larger problem.
 
 - **Threads.** `threading`, `queue`, `concurrent.futures`, and a running
   `asyncio` event loop, against [FSU pthreads
-  3.14](https://github.com/tachytelic/FSU-Pthreads-3.14-for-SCO-OpenServer-5)
+  3.14](https://github.com/scoexpert/FSU-Pthreads-3.14-for-SCO-OpenServer-5)
   linked statically. A CPU-bound thread is preempted; a thread blocked on a
   socket does not stop the others. One rule applies to threaded socket code
   and is set out below.
@@ -97,7 +97,7 @@ linked statically, and so is OpenSSL.
 
 ```bash
 cd /usr/local
-/usr/local/bin/curl -LO https://github.com/tachytelic/Python-3.10.13-for-SCO-OpenServer-5/releases/download/v1.0.0/python-3.10.13-sco.tar.gz
+/usr/local/bin/curl -LO https://github.com/scoexpert/Python-3.10.13-for-SCO-OpenServer-5/releases/download/v1.0.0/python-3.10.13-sco.tar.gz
 gtar xzf python-3.10.13-sco.tar.gz
 mv py_install python-3.10.13
 /usr/local/python-3.10.13/bin/python3 -V
@@ -119,7 +119,7 @@ export PATH
 
 OpenSSL's compiled-in default CA file here is `/usr/local/ssl/cert.pem`, and
 that is where `ssl.create_default_context()` looks. If
-[curl-sco](https://github.com/tachytelic/curl-7.88.1-for-SCO-OpenServer-5)
+[curl-sco](https://github.com/scoexpert/curl-7.88.1-for-SCO-OpenServer-5)
 is installed, Mozilla's bundle is already at `/usr/local/etc/ssl/cert.pem`,
 so link it:
 
@@ -187,7 +187,7 @@ over but both worth knowing:
   thread delays its siblings' I/O.
 
 See the [FSU pthreads
-repository](https://github.com/tachytelic/FSU-Pthreads-3.14-for-SCO-OpenServer-5)
+repository](https://github.com/scoexpert/FSU-Pthreads-3.14-for-SCO-OpenServer-5)
 for the full set.
 
 ## Quick test
@@ -229,7 +229,7 @@ Only the first two are mandatory. Each of the rest adds a module, and
 
 Python 3.10 requires OpenSSL 1.1.1 or later, so the 1.0.2q that the Python
 3.7 port uses is too old.
-[openssl-sco](https://github.com/tachytelic/OpenSSL-3.5.0-for-SCO-OpenServer-5)
+[openssl-sco](https://github.com/scoexpert/OpenSSL-3.5.0-for-SCO-OpenServer-5)
 installs 3.5.0 at `/usr/local/openssl-3.5.0`, but configures it `no-threads`,
 and `_ssl.c` refuses to compile unless `OPENSSL_THREADS` is defined. So a
 second copy is needed, in its own prefix:
@@ -429,7 +429,7 @@ The binary is statically linked against FSU Pthreads 3.14, which the Florida
 State University distributes under the GNU Library General Public License
 version 2. Its sources, and the patches needed to build it on OpenServer
 5.0.7, are at
-[FSU-Pthreads-3.14-for-SCO-OpenServer-5](https://github.com/tachytelic/FSU-Pthreads-3.14-for-SCO-OpenServer-5).
+[FSU-Pthreads-3.14-for-SCO-OpenServer-5](https://github.com/scoexpert/FSU-Pthreads-3.14-for-SCO-OpenServer-5).
 
 It is also statically linked against OpenSSL 3.5.0, which is distributed
 under the Apache License 2.0.
@@ -439,15 +439,15 @@ The patches and build scripts here are released under the MIT license. See
 
 ## See also
 
-- [Python 3.7.17 for SCO](https://github.com/tachytelic/Python-3.7.17-for-SCO-OpenServer-5)
+- [Python 3.7.17 for SCO](https://github.com/scoexpert/Python-3.7.17-for-SCO-OpenServer-5)
   is the previous ceiling, and is still the one to use if you want a build
   that has been in service longer.
-- [FSU pthreads 3.14 for OpenServer 5.0.7](https://github.com/tachytelic/FSU-Pthreads-3.14-for-SCO-OpenServer-5)
+- [FSU pthreads 3.14 for OpenServer 5.0.7](https://github.com/scoexpert/FSU-Pthreads-3.14-for-SCO-OpenServer-5)
   gives this build its threads, and is where the threading limits are
   documented.
-- [Python 3.6.15 for SCO](https://github.com/tachytelic/Python-3.6.15-for-SCO-OpenServer-5)
+- [Python 3.6.15 for SCO](https://github.com/scoexpert/Python-3.6.15-for-SCO-OpenServer-5)
   is the most modern Python that needs no threads library on the box.
-- [curl 7.88.1 for SCO](https://github.com/tachytelic/curl-7.88.1-for-SCO-OpenServer-5)
+- [curl 7.88.1 for SCO](https://github.com/scoexpert/curl-7.88.1-for-SCO-OpenServer-5)
   provides the CA bundle this build wants for HTTPS.
 - [More SCO OpenServer 5 binaries](https://scoexpert.com/guides/sco-openserver-5-binaries/)
   including bash, rsync, tar and xz, with notes on running these systems
