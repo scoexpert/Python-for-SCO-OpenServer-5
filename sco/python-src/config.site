@@ -1,0 +1,37 @@
+# what configure cannot find out without running a program, or finds out wrongly
+ac_cv_file__dev_ptmx=yes
+ac_cv_file__dev_ptc=no
+ac_cv_buggy_getaddrinfo=no
+# poll() does not come back once the threads library has started: select() is used
+ac_cv_func_poll=no
+ac_cv_header_poll_h=no
+ac_cv_func_kqueue=no
+ac_cv_header_sys_event_h=no
+ac_cv_func_wcsftime=no
+ac_cv_header_libintl_h=no
+# the threads library is linked with everything
+ac_cv_header_pthread_h=yes
+ac_cv_pthread_is_default=yes
+# sco_python.c
+ac_cv_func_sem_open=yes
+ac_cv_func_sem_unlink=yes
+ac_cv_func_sem_timedwait=yes
+ac_cv_func_sem_getvalue=yes
+ac_cv_func_sem_clockwait=no
+ac_cv_header_semaphore_h=yes
+ac_cv_posix_semaphores_enabled=yes
+ac_cv_broken_sem_getvalue=no
+ac_cv_func_shm_open=yes
+ac_cv_func_shm_unlink=yes
+ac_cv_x87_double_rounding=no
+ac_cv_tanh_preserves_zero_sign=yes
+ac_cv_have_long_long_format=yes
+# SCO's returns a pointer, not an error number
+ac_cv_func_getlogin_r=no
+# t_open() is there, but nothing here uses it
+ac_cv_lib_nsl_t_open=no
+ac_cv_search_login_tty='none required'
+ac_cv_func_forkpty=yes
+ac_cv_func_strsignal=no
+# it works (sco_test.py, "dates")
+ac_cv_working_tzset=yes

@@ -1,24 +1,16 @@
 MIT License
 
-Copyright (c) 2026 Paul
+Copyright (c) 2026 Paul Murana
 
-This license covers the build scripts (build.sh and
-openssl-threads/build.sh), the patches (patches/ and
-openssl-threads/patches/), openssl-threads/sco-compat.h, and the test
-scripts (t-threads.py, t-ssl.py, t-310.py, t-modules.py) in this
-repository.
-Python itself, and the prebuilt python-3.10.13-sco.tar.gz binary built from Python 3.10.13 with
-these patches applied, are licensed separately under the Python Software
-Foundation License: see https://docs.python.org/3.10/license.html.
+This licence covers our own files in the sco directory: the notes, the build
+settings, the tests and the code that supplies what OpenServer lacks.
 
-The binary is statically linked against FSU Pthreads 3.14, which is
-distributed by the Florida State University under the GNU Library General
-Public License version 2. The sources for it, and the patches needed to
-build it on OpenServer 5.0.7, are at
-https://github.com/tachytelic/FSU-Pthreads-3.14-for-SCO-OpenServer-5.
-
-It is also statically linked against OpenSSL 3.5.0, which is distributed
-under the Apache License 2.0: see https://www.openssl.org/source/license.html.
+Python, and the changes to it, are under the Python Software Foundation
+License: https://docs.python.org/3.14/license.html. The threads library and
+the changes to it (fsu-pthreads-3.14-*.patch, fsu-config.h) are under the GNU
+Library General Public License version 2. fma() and nextafter() in sco_math.c
+are from musl, Copyright (c) 2005-2020 Rich Felker, et al., under the MIT
+licence below. The package contains the licences of all the libraries in it.
 
 ----
 

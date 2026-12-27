@@ -1,0 +1,14 @@
+How Python 3.14.11 was built for SCO OpenServer 5
+=================================================
+
+  python-3.14.11-sco.patch      the changes to Python
+  fsu-pthreads-3.14-*.patch     the changes to the threads library: apply 1, 2, 3
+  python-src/                   what OpenServer lacks or gets wrong: named
+                                semaphores, shared memory, random numbers from
+                                the entropy daemon, dates after 2038, fma()
+  build.txt                     sources, checksums and settings of every part
+  python-src/sco_test.py        our tests, one for each thing that was wrong
+  python-src/testfix.py         the changes to Python's own tests, with the
+                                reason for each one that is left out
+
+It was compiled on Linux with GCC 13 for OpenServer 5.

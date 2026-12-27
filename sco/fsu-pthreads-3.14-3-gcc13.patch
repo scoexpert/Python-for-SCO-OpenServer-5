@@ -1,0 +1,958 @@
+--- a/include/pthread/sco_setjmp.h
++++ b/include/pthread/sco_setjmp.h
+@@ -39,7 +39,7 @@
+ typedef int pthread_sigjmp_buf[68];
+ #endif
+ 
+-extern int pthread_sigsetjmp (pthread_sigjmp_buf, int, int);
++extern int pthread_sigsetjmp (pthread_sigjmp_buf, int, int) __attribute__((returns_twice));
+ extern void pthread_siglongjmp (pthread_sigjmp_buf, int, int);
+ 
+ #define SYS_SIGSETJMP   pthread_sigsetjmp
+--- a/malloc/gmalloc.c
++++ b/malloc/gmalloc.c
+@@ -531,7 +531,13 @@
+ 		  (*__morecore) (0) == ADDRESS (block + lastblocks) &&
+ 		  (morecore ((blocks - lastblocks) * BLOCKSIZE)) != NULL)
+ 		{
+-		  _heapinfo[block].free.size = blocks;
++		  /* morecore() may have moved the info table, and the old
++		     table, now free, may lie just before the block being
++		     extended: the two are then one block, which begins
++		     earlier.  Extending the old number instead gave out
++		     memory that was in use.  (Later GNU mallocs do this.) */
++		  block = _heapinfo[0].free.prev;
++		  _heapinfo[block].free.size += blocks - lastblocks;
+ 		  _bytes_free += (blocks - lastblocks) * BLOCKSIZE;
+ 		  continue;
+ 		}
+--- a/src/cond.c
++++ b/src/cond.c
+@@ -191,7 +191,13 @@
+   }
+   CLEAR_KERNEL_FLAG;
+ 
++#ifdef SCO5
++  /* errno is whatever the handlers left that ran while we slept, not ours:
++   * the wait itself has not failed (a caller may be woken for nothing) */
++  return(0);
++#else
+   return(get_errno());
++#endif
+ }
+ 
+ /*------------------------------------------------------------*/
+@@ -260,11 +266,22 @@
+   }
+   CLEAR_KERNEL_FLAG;
+ 
++#ifdef SCO5
++  /* likewise: an error is "timed out" if the time has come, else nothing */
++  if ((error = get_errno())) {
++    struct timeval now, until;
++
++    gettimeofday(&now, (struct timezone *) NULL);
++    P2U_TIME(until, (*timeout));
++    error = GTEQ_TIME(now, until) ? ETIMEDOUT : 0;
++  }
++#else
+   error = get_errno();
+ #ifdef ETIMEDOUT
+   if (error == EAGAIN)
+     error = ETIMEDOUT;
+ #endif
++#endif
+ 
+   return(error);
+ }
+--- a/src/disp.c
++++ b/src/disp.c
+@@ -103,10 +103,11 @@
+  * pthread_sched - dispatcher
+  * assumes SET_KERNEL_FLAG
+  */
++static volatile pthread_t old, new;
++static void pthread_sched_rest() __attribute__((noinline));
++
+ void pthread_sched()
+ {
+-  static volatile pthread_t old, new;
+-  pthread_t pthread_sched_new_signals();
+   
+   old = mac_pthread_self();
+ #if defined(DEF_RR)
+@@ -132,9 +133,23 @@
+   }
+ #endif
+ 
++  /*
++   * The stack of a thread that has returned is freed, so nothing of a frame on
++   * it may be used after that: not only the variables of this function but also
++   * what the compiler keeps there.  The rest is a function of its own, whose
++   * frame is on the temporary stack.
++   */
++  if (old && old->state & T_RETURNED)
++    SWITCH_TO_STACK(SA((int) pthread_tempstack_top) - SA(WINDOWSIZE), old);
++  pthread_sched_rest();
++}
++
++static void pthread_sched_rest()
++{
++  pthread_t pthread_sched_new_signals();
++
+   do {
+     if (old && old->state & T_RETURNED) {
+-      SWITCH_TO_STACK(SA((int) pthread_tempstack_top) - SA(WINDOWSIZE), old);
+       if (old->state & T_DETACHED) {
+ #ifdef MALLOC
+ 	pthread_free(old->stack_base);
+--- a/src/io.c
++++ b/src/io.c
+@@ -1417,51 +1417,141 @@
+ 
+ #elif defined(SCO5)
+ /*
++ * may_read - wait until a read of fd will not hold up the whole process.
++ * Returns with the kernel flag set, or -1.
++ * The descriptor's own O_NONBLOCK is left alone. Turning it on around each
++ * read, as acquire_fdlock does, makes an empty terminal look like the end
++ * of the file (a stream then returns 0), and every process that shares the
++ * open file sees the change for as long as it lasts.
++ */
++static int may_read(int fd)
++{
++  extern int fd_reader_wait();
++  struct pollfd pfd;
++  struct stat st;
++  int flags = fcntl(fd, F_GETFL, 0);
++
++  if (flags == -1)
++    return(NOTOK);
++  SET_KERNEL_FLAG;
++  if (flags & (O_NONBLOCK | O_NDELAY))
++    return(OK);
++  while (TRUE) {
++    int saved_errno = errno;
++    pfd.fd = fd;
++    pfd.events = POLLIN;
++    pfd.revents = 0;
++    if (POLL(&pfd, 1, 0) != 0 && pfd.revents) {
++      errno = saved_errno;
++      return(OK);
++    }
++    /* a directory is never ready on 5.0.6 and 5.0.7: let read() refuse it */
++    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
++      errno = saved_errno;
++      return(OK);
++    }
++    errno = saved_errno;
++    CLEAR_KERNEL_FLAG;
++    if (fd_reader_wait(fd, NULL) == -1)
++      return(NOTOK);
++    SET_KERNEL_FLAG;
++  }
++}
++
++/*
+  * read - 
+  */
+ ssize_t pthread_read(int    fd, 
+              void   *buf, 
+              size_t nbytes)
+ {
+-  int ret;
+-  register struct fdentry* entry;
++  int ret, error;
+   extern int pthread_sys_read();
+-  extern int fd_reader_wait();
+-
+-  if ((entry=acquire_fdlock(fd))==0) {
+-     return(NOTOK);
+-   }
+-
+-  while ((ret = pthread_sys_read(fd, buf, nbytes)) < OK) {
+-    switch(PTHREAD_WOULDBLOCK(get_errno()) ? EWOULDBLOCK : get_errno()) {
+-    case EWOULDBLOCK:
+-#ifndef __USE_POSIX
+-         if (entry->blocking) {
+-#endif
+-            release_fdlock(fd);
+-            if (fd_reader_wait (fd, NULL)==-1)
+-             return (NOTOK);
+-            if ((entry=acquire_fdlock(fd))==0)
+-             {
+-               return(NOTOK);
+-             }
+-            break;
+-#ifndef __USE_POSIX
+-          }
+-#endif
+-    default:
+-         release_fdlock(fd);
+-         return (NOTOK);
+ 
++  while (TRUE) {
++    if (may_read(fd) < 0)
++      return(NOTOK);
++    ret = pthread_sys_read(fd, buf, nbytes);
++    error = errno;
++    CLEAR_KERNEL_FLAG;
++    errno = error;
++    if (ret >= 0 || (error != EINTR
+ #ifdef ERESTART
+-    case ERESTART:
++                     && error != ERESTART
+ #endif
+-    case EINTR:
+-         break;
++                    ))
++      return(ret);
++  }
++}
++
++/*
++ * put - write, or send, as much as the system will take of a large piece.
++ * One message to a TCP connection needs a kernel buffer of its size in one
++ * block.  OpenServer 5.0.5 has 2 MB for all of them: a megabyte is refused
++ * for ever, with "try again" while poll() says that there is room, and so
++ * is 64 KB when the memory has come to be in small blocks.  So never offer
++ * a stream socket more than 64 KB, and less when that is refused and there
++ * is room.  Go on until there is none, as one large send would: asyncio
++ * counts on that.  Everything else gets the one plain call.
++ */
++static int put(int fd, const char *buf, size_t n, int sending, int flags,
++               const struct sockaddr *to, int tolen)
++{
++  extern int pthread_sys_write();
++  int type = 0, len = sizeof(type), ret, saved_errno = errno;
++  size_t done = 0, most = 65536, now;
++  struct pollfd pfd;
++
++  if (n > 1024 && (getsockopt(fd, SOL_SOCKET, SO_TYPE, (void *)&type, &len) != 0 || type != SOCK_STREAM))
++    type = 0;
++  errno = saved_errno;
++  if (!type)
++    return(sending ? SENDTO(fd, buf, n, flags, to, tolen) : pthread_sys_write(fd, buf, n));
++  while (TRUE) {
++    now = n - done < most ? n - done : most;
++    ret = sending ? SENDTO(fd, buf + done, now, flags, to, tolen) : pthread_sys_write(fd, buf + done, now);
++    if (ret > 0) {
++      done += ret;
++      if (done >= n || ret < (int)now)
++        return(done);
++      continue;
+     }
+-  }      
+-  release_fdlock(fd);
+-  return(ret);
++    saved_errno = errno;
++    if (ret == 0 || now <= 1024 || !PTHREAD_WOULDBLOCK(saved_errno))
++      break;
++    pfd.fd = fd;
++    pfd.events = POLLOUT;
++    pfd.revents = 0;
++    ret = POLL(&pfd, 1, 0) > 0 && (pfd.revents & POLLOUT) ? NOTOK : NOTOK - 1;
++    if (ret != NOTOK)
++      break;
++    most = now > 4096 ? now / 4 : 1024;
++  }
++  if (done)
++    return(done);		/* what stopped it will be said next time */
++  errno = saved_errno;
++  return(ret == 0 ? 0 : NOTOK);
++}
++
++/*
++ * room_or_wait - after a write that found no room: wait until there is some.
++ * A pipe can say there is, and still refuse a message that needs more; then
++ * only time helps.
++ */
++static int room_or_wait(int fd)
++{
++  extern int fd_writer_wait();
++  struct pollfd pfd;
++  struct timespec pause;
++
++  pfd.fd = fd;
++  pfd.events = POLLOUT;
++  pfd.revents = 0;
++  if (POLL(&pfd, 1, 0) <= 0)
++    return(fd_writer_wait(fd, NULL));
++  pause.tv_sec = 0;
++  pause.tv_nsec = 10000000;
++  return(nanosleep(&pause, (struct timespec *)0));
+ }
+ 
+ /*
+@@ -1471,7 +1561,7 @@
+               const void *buf, 
+               size_t     nbytes)
+ {
+-  int ret;
++  int ret, sent = 0;
+   register struct fdentry* entry;
+   extern int pthread_sys_write();
+   extern int fd_writer_wait();
+@@ -1479,21 +1569,26 @@
+   if ((entry=acquire_fdlock(fd))==0) {
+      return(NOTOK);
+    }
+-  while ((ret = pthread_sys_write(fd, buf, nbytes)) < OK) {
++  /* a blocking write to a pipe takes everything before it returns, unless a
++   * signal handler ran: this used to return with what there was room for */
++  while ((ret = put(fd, (const char *)buf + sent, nbytes - sent, FALSE, 0, NULL, 0)) < OK ||
++         (entry->blocking && ret > 0 && (sent += ret) < nbytes)) {
++    if (ret > 0)
++      continue;
+     switch(PTHREAD_WOULDBLOCK(get_errno()) ? EWOULDBLOCK : get_errno()) {
+     case EWOULDBLOCK:
+ #ifndef __USE_POSIX
+          if (entry->blocking) {
+ #endif
+             release_fdlock(fd);
+-            if (fd_writer_wait (fd, NULL)==-1)
+-             return (NOTOK);
++            if (room_or_wait(fd) < 0)
++             return (sent ? sent : NOTOK);
+             if ((entry=acquire_fdlock(fd))==0)
+              {
+           #if defined(IO_DEBUG)
+                fprintf(stderr, "acquire_fdlock failed: errno=%d\n", errno); fflush(stderr);
+           #endif
+-               return(NOTOK);
++               return(sent ? sent : NOTOK);
+              }
+             break;
+ #ifndef __USE_POSIX
+@@ -1501,7 +1596,7 @@
+ #endif
+     default:
+          release_fdlock(fd);
+-         return (NOTOK);
++         return (sent ? sent : NOTOK);
+ 
+ #ifdef ERESTART
+     case ERESTART:
+@@ -1511,7 +1606,7 @@
+     }
+   }      
+   release_fdlock(fd);
+-  return(ret);
++  return(ret > 0 && sent ? sent : ret);
+ }
+ 
+ /*
+@@ -2240,6 +2335,120 @@
+ #endif
+ }
+ 
++#if defined(SCO5) && defined(USE_POLL)
++/*------------------------------------------------------------*/
++/*
++ * recv, recvfrom, send, sendto - as the system's, but only the calling
++ * thread waits. recv and send were not here at all: a thread in recv held
++ * the whole process in the kernel until a signal happened along.
++ * As in read, a wait that a signal handler interrupts ends with EINTR.
++ */
++/* a stream socket that was never connected is never ready either: the
++ * system says ENOTCONN to a read at once, and waiting for it is for ever */
++static int not_connected(int s)
++{
++  struct pollfd pfd;
++  struct sockaddr name;
++  int type, len = sizeof(type), saved_errno = errno, r;
++
++  SET_KERNEL_FLAG;
++  pfd.fd = s;
++  pfd.events = POLLIN;
++  pfd.revents = 0;
++  r = POLL(&pfd, 1, 0) == 0
++      && GETSOCKOPT(s, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM
++      && (len = sizeof(name), GETPEERNAME(s, &name, &len)) < 0 && errno == ENOTCONN;
++  CLEAR_KERNEL_FLAG;
++  errno = saved_errno;
++  return(r);
++}
++int recvfrom(int s, void *buf, int len, int flags, struct sockaddr *from,
++             int *fromlen)
++{
++  int ret, error;
++
++  while (TRUE) {
++    if (flags & MSG_OOB)
++      SET_KERNEL_FLAG;
++    else if (not_connected(s)) {
++      errno = ENOTCONN;
++      return(NOTOK);
++    } else if (may_read(s) < 0)
++      return(NOTOK);
++    ret = RECVFROM(s, buf, len, flags, from, fromlen);
++    error = errno;
++    CLEAR_KERNEL_FLAG;
++    errno = error;
++    if (ret >= 0 || (error != EINTR
++#ifdef ERESTART
++                     && error != ERESTART
++#endif
++                    ))
++      return(ret);
++  }
++}
++
++int recv(int s, void *buf, int len, int flags)
++{
++  return(recvfrom(s, buf, len, flags, (struct sockaddr *)0, (int *)0));
++}
++
++int sendto(int s, const void *msg, int len, int flags,
++           const struct sockaddr *to, int tolen)
++{
++  extern int fd_writer_wait();
++  int mode = fcntl(s, F_GETFL, 0), ret, error, sent = 0;
++  struct pollfd pfd;
++  struct timespec pause;
++
++  if (mode == -1)
++    return(NOTOK);
++  if (mode & (O_NDELAY | O_NONBLOCK))
++    return(put(s, msg, len, TRUE, flags, to, tolen));
++  while (TRUE) {
++    /* a blocking send takes everything, so go on until it has */
++    SET_KERNEL_FLAG;
++    fcntl(s, F_SETFL, mode | O_NONBLOCK);
++    ret = put(s, (const char *)msg + sent, len - sent, TRUE, flags, to, tolen);
++    error = errno;
++    fcntl(s, F_SETFL, mode);
++    CLEAR_KERNEL_FLAG;
++    if (ret >= 0) {
++      sent += ret;
++      if (sent >= len || ret == 0)
++        return(sent);
++      continue;
++    }
++    if (error == EINTR
++#ifdef ERESTART
++        || error == ERESTART
++#endif
++       )
++      continue;
++    errno = error;
++    if (!PTHREAD_WOULDBLOCK(error))
++      return(sent ? sent : NOTOK);
++    pfd.fd = s;
++    pfd.events = POLLOUT;
++    pfd.revents = 0;
++    if (POLL(&pfd, 1, 0) > 0) {
++      /* there is room, but not enough for this message */
++      pause.tv_sec = 0;
++      pause.tv_nsec = 10000000;
++      ret = nanosleep(&pause, (struct timespec *)0);
++    }
++    else
++      ret = fd_writer_wait(s, NULL);
++    if (ret < 0)
++      return(sent ? sent : NOTOK);
++  }
++}
++
++int send(int s, const void *msg, int len, int flags)
++{
++  return(sendto(s, msg, len, flags, (const struct sockaddr *)0, 0));
++}
++#else
+ /*------------------------------------------------------------*/
+ /*
+  * recvfrom - Same as POSIX.1 recvfrom except that it blocks only
+@@ -2477,6 +2686,8 @@
+   }
+ }
+ 
++#endif /* SCO5 && USE_POLL */
++
+ #endif /* IO && !__FreeBSD__ && !SVR4 */
+ 
+ #if defined(_M_UNIX)
+@@ -2517,6 +2728,7 @@
+             struct sockaddr tmpname;
+ 
+             release_fdlock(s);
++	  wait_again:
+ 	    if (fd_writer_wait(s, NULL)==-1)
+              return (NOTOK);
+ 	    tmpnamelen = sizeof(tmpname);
+@@ -2528,6 +2740,20 @@
+ 
+ 	       /* Get the error, this function should not fail */
+ 	       GETSOCKOPT(s, SOL_SOCKET, SO_ERROR, &ret, &tmpnamelen); 
++	       if (ret == 0) {	/* woken early: a local connection waits for the other side's accept() */
++	         struct pollfd pfd;
++	         int writable;
++
++	         SET_KERNEL_FLAG;
++	         pfd.fd = s;
++	         pfd.events = POLLOUT;
++	         pfd.revents = 0;
++	         writable = POLL(&pfd, 1, 0) != 0;
++	         CLEAR_KERNEL_FLAG;
++	         if (!writable)
++	           goto wait_again;
++	         return (OK);	/* accepted, and closed again already */
++	       }
+ 	       errno = ret;
+ 	       return (NOTOK);
+ 	     }
+--- a/src/pthread.c
++++ b/src/pthread.c
+@@ -1,3 +1,4 @@
++static void pthread_terminate();
+ /* Copyright (C) 1992-2000 the Florida State University
+    Distributed by the Florida State University under the terms of the
+    GNU Library General Public License.
+@@ -48,7 +49,7 @@
+ #endif
+ 
+ volatile int pthread_started = FALSE;
+-static volatile int n_pthreads = 0;
++volatile int n_pthreads = 0;	/* fork() sets it */
+ static volatile pthread_key_t n_keys = 0;
+ static void (*key_destructor[_POSIX_DATAKEYS_MAX])();
+ 
+@@ -260,7 +261,6 @@
+ #ifdef REAL_TIME
+   struct timespec tp;
+ #endif /* REAL_TIME */
+-  static void pthread_terminate();
+ #ifdef DEBUG
+ #ifdef STAND_ALONE
+ pthread_timer_q_t pthread_timer;              /* timer queue                 */
+--- a/src/sco/sigsetjmp.S
++++ b/src/sco/sigsetjmp.S
+@@ -126,6 +126,7 @@
+ 	cmpl	$0,12(%esp)
+ 	je	2f
+ 	fnsave	32(%eax)
++	frstor	32(%eax)
+ 2:
+         popl    %edx
+         movl    %esp,16(%eax)
+--- a/src/signal.c
++++ b/src/signal.c
+@@ -1,3 +1,7 @@
++static int aio_calculate();
++static int aio_handle();
++static int aio_wait();
++static int aio_poll();
+ /* Copyright (C) 1992-2000 the Florida State University
+    Distributed by the Florida State University under the terms of the
+    GNU Library General Public License.
+@@ -380,7 +384,6 @@
+ {
+   register struct context_t *scp;
+ #if defined(IO) && defined(_M_UNIX) && defined(USE_POLL)
+-  static int aio_calculate();
+ #endif
+ #ifdef C_CONTEXT_SWITCH
+   extern void pthread_fake_call_wrapper_wrapper();
+@@ -406,7 +409,23 @@
+         pthread_q_primary_enq(&ready, p);
+       } else
+ #endif /* DEF_RR */
++      {
++        pthread_t self = mac_pthread_self();
++
+         pthread_cancel_timed_sigwait(p, TRUE, ANY_TIME, p->queue != &ready);
++#ifdef DEF_RR
++        /*
++         * One that slept goes before one that is busy. A busy process gets
++         * this signal only every 55 ms on OpenServer 5.0.6 and 5.0.7, so to
++         * leave the busy thread its slice doubles the wait.
++         */
++        if (self != NO_PTHREAD && self->queue == &ready &&
++            ready.head == self && ready.tail != self) {
++          pthread_q_deq(&ready, self, PRIMARY_QUEUE);
++          pthread_q_primary_enq(&ready, self);
++        }
++#endif
++      }
+       return(TRUE);
+ #if defined(REAL_TIME) && defined(DEF_RR)
+     }
+@@ -572,7 +591,6 @@
+   struct itimerval it;
+   struct timespec now;
+   extern pthread_t pthread_q_all_find_receiver();
+-  static int aio_handle();
+ 
+   /*
+    * Determine who needs to get the signal (in the following order):
+@@ -586,6 +604,13 @@
+    *      if signal already pending, it's lost
+    */
+   if (p != NO_PTHREAD &&
++#ifdef SCO5
++      /* The code is a thread only if pthread_kill() put it there. The
++       * system's own are small numbers: 1 is "a child has ended", which went
++       * to a thread at address 1, and whoever waited for the child waited
++       * for ever. */
++      (unsigned int) code >= 4096 &&
++#endif
+       (p->nscp == DIRECTED_AT_THREAD ||
+        pthread_not_called_from_sighandler(p->context[JB_PC])) &&
+       (p = (pthread_t) code))
+@@ -615,6 +640,12 @@
+       pthread_pending_sigaction.func = NULL;
+       pthread_pending_sigaction.arg = NULL;
+     }
++#if defined(SCO5) && defined(USE_POLL)
++    /* Descriptors were looked at only when no thread could run: with one
++     * thread busy, a thread waiting for input waited for ever. */
++    if (gnfds > 0 && ready.head != NO_PTHREAD)
++      aio_poll();
++#endif
+     if (
+ #ifdef DEF_RR
+         pthread_timer.head != NO_TIMER && (p = pthread_timer.head->thread)
+@@ -632,11 +663,11 @@
+       struct timeval now;
+ 
+       gettimeofday(&now, (struct timezone *) NULL);
+-      if (GT_TIME(p->tp, now)) {
++      if (GT_TIME(pthread_timer.head->tp, now)) {
+         struct itimerval it;
+ 
+         it.it_interval.tv_sec = it.it_interval.tv_usec = 0;
+-        MINUS_TIME(it.it_value, p->tp, now);
++        MINUS_TIME(it.it_value, pthread_timer.head->tp, now);
+         setitimer(ITIMER_REAL, &it, (struct itimerval *) NULL);
+         return;
+       }
+@@ -656,7 +687,9 @@
+   else if (sig == SIGCHLD) {
+     extern int wait_handle();
+     wait_handle();
+-    if (p == NO_PTHREAD)
++    if (pthread_user_handler[sig].sa_handler == SIG_DFL ||
++        pthread_user_handler[sig].sa_handler == SIG_IGN ||
++        !(p = pthread_q_all_find_receiver(&all, sig)))
+       return;
+   }
+ #endif
+@@ -701,7 +734,6 @@
+ {
+   register int sig;
+ #if defined(_M_UNIX)
+-  static int aio_wait();
+ #endif
+ 
+   do {
+@@ -1798,7 +1830,6 @@
+   int time_read = FALSE;
+ #if defined(IO) && defined(_M_UNIX)
+   int recalculate = 0;
+-  static int aio_calculate();
+ #endif
+ 
+   /*
+@@ -1888,6 +1919,21 @@
+        _exit(1);
+      }
+ #endif
++#if defined(DEF_RR) && !defined(TIMER_DEBUG)
++    else {
++      /*
++       * The timer has run out already, but its thread is still on its way
++       * to sleep and has not said so in its state: this call came from
++       * there. Nothing was taken off the queue, so going round again would
++       * never end. Leave the timer; it goes off as soon as we are out.
++       */
++      if (!time_read) {
++        gettimeofday(&now, (struct timezone *) NULL);
++        time_read = TRUE;
++      }
++      break;
++    }
++#endif
+ 
+ #ifdef DEF_RR
+     /*
+@@ -1956,8 +2002,13 @@
+   /*
+    * overwrite timer if current request needs to be served next or invalidate
+    */
+-  if (tmr != NO_TIMER)
++  if (tmr != NO_TIMER) {
+     MINUS_TIME(it.it_value, tmr->tp, now);
++    if (it.it_value.tv_sec < 0 || LE0_TIME(it.it_value)) {
++      it.it_value.tv_sec = 0;
++      it.it_value.tv_usec = 1;
++    }
++  }
+   else
+     it.it_value.tv_sec = it.it_value.tv_usec = 0;
+ 
+@@ -2230,6 +2281,18 @@
+   if (sig == SIGPROF)
+     return(SIGACTION(sig, act, oact));
+ 
++#ifdef SCO5
++  /* SIGCANCEL is SIGXFSZ here. Inside the library it means "cancel", but a
++   * program may still ask the system to ignore the file size signal. */
++  if (sig == SIGXFSZ && sig == SIGCANCEL) {
++    if (act && act->sa_handler != SIG_IGN && act->sa_handler != SIG_DFL) {
++      set_errno(EINVAL);
++      return(-1);
++    }
++    return(SIGACTION(sig, act, oact));
++  }
++#endif
++
+   if ((sigismember(&cantmask, sig) && act) || sig < 1 || sig >= NSIG) {
+     set_errno(EINVAL);
+     return(-1);
+@@ -2283,8 +2346,22 @@
+    * for signals that have a defined sa_flags bit
+    */
+   if (sig == SIGCHLD) {
++#ifdef SCO5
++    /* The library has to go on hearing of children: with the program's own
++     * handler, or none, at process level every waitpid() slept for ever.
++     * Only "ignore" is passed on, for what it does with the dead child. */
++    if (act->sa_handler != SIG_IGN) {
++      vec.sa_handler = sighandler;
++      pthread_sigcpyset2set(&vec.sa_mask, &all_signals);
++    }
++    else {
++      vec.sa_handler = SIG_IGN;
++      vec.sa_mask = act->sa_mask;
++    }
++#else
+     vec.sa_handler = act->sa_handler;
+     vec.sa_mask = act->sa_mask;
++#endif
+     vec.sa_flags = 
+ #ifdef SA_NOCLDSTOP
+       (act->sa_flags & SA_NOCLDSTOP ? SA_NOCLDSTOP : 0);
+@@ -2294,6 +2371,10 @@
+ #ifdef __linux__
+     vec.sa_restorer = NULL;
+ #endif /* __linux__ */
++#ifdef SCO5
++    if (act->sa_handler != SIG_IGN)
++      vec.sa_flags |= SA_SIGINFO | SA_RESTART;
++#endif
+     SIGACTION(sig, &vec, (struct sigaction *) NULL);
+   }
+ #endif /* !STAND_ALONE */
+@@ -2441,13 +2522,13 @@
+ 
+ #ifdef DEF_RR
+       if (tmr = pthread_timer.head) {
+-        while (tmr->thread != p)
++        while (tmr && tmr->thread != p)
+           tmr = tmr->next[TIMER_QUEUE];
+ #else
+       if (tmr = p) {
+ #endif
+     
+-        if (GT_TIME(tmr->tp, now)) {
++        if (tmr && GT_TIME(tmr->tp, now)) {
+           MINUS_TIME(now, tmr->tp, now);
+           U2P_TIME((rmtp), now);
+         }
+@@ -2485,6 +2566,12 @@
+ 
+   if (pthread_timed_sigwait(p, rqtp, REL_TIME, NULL, NULL) != 0) {
+     CLEAR_KERNEL_FLAG;
++    /* nothing (left) to wait for: that is success. Others may run. */
++    if (get_errno() == EAGAIN && rqtp && rqtp->ts_sec <= 0) {
++      set_errno(0);
++      sched_yield();
++      return(0);
++    }
+     return(-1);
+   }
+ 
+@@ -2524,12 +2611,12 @@
+ 
+ #ifdef DEF_RR
+     if (tmr = pthread_timer.head) {
+-      while (tmr->thread != p)
++      while (tmr && tmr->thread != p)
+         tmr = tmr->next[TIMER_QUEUE];
+ #else
+     if (tmr = p) {
+ #endif
+-      if (GT_TIME(tmr->tp, now)) {
++      if (tmr && GT_TIME(tmr->tp, now)) {
+         if (rmtp) {
+           MINUS_TIME(now, tmr->tp, now);
+           U2P_TIME((*rmtp), now);
+@@ -3159,7 +3246,6 @@
+   int i, count = 0;
+   int saved_errno;
+   struct pollfd* cfds;
+-  static int aio_calculate();
+ 
+   if (gnfds == 0)
+    {
+@@ -3875,7 +3961,34 @@
+ #if defined(__linux__)
+   return(pthread_poll(fds, nfds, timeout));
+ #elif defined(_M_UNIX)
+-  return(pthread_sys_poll(fds, nfds, timeout));
++  /* OpenServer 5.0.5 answers EINVAL for a device whose driver cannot be
++   * polled (/dev/null is one), and for every other descriptor of the same
++   * call with it.  5.0.6 and 5.0.7 say that such a device is ready.  Do the
++   * same: ask for each by itself, and count those as ready. */
++  int i, n, none = 0, r = pthread_sys_poll(fds, nfds, timeout);
++
++  if (r != -1 || get_errno() != EINVAL || nfds <= 0)
++    return(r);
++  for (i = n = 0; i < nfds; i++) {
++    fds[i].revents = 0;
++    if (fds[i].fd < 0)
++      continue;
++    r = pthread_sys_poll(&fds[i], 1, 0);
++    if (r == -1) {
++      if (get_errno() != EINVAL)
++        return(r);
++      fds[i].revents = fds[i].events & (POLLIN | POLLOUT);
++      none++;
++    }
++    if (fds[i].revents)
++      n++;
++  }
++  if (none == 0) {   /* the call itself was wrong */
++    set_errno(EINVAL);
++    return(-1);
++  }
++  set_errno(0);
++  return(n);
+ #else
+   return(syscall(SYS_poll, fds, nfds, timeout));
+ #endif
+@@ -3908,3 +4021,53 @@
+ }
+ 
+ #endif /* SCO5 */
++
++#if defined(SCO5) && defined(IO) && defined(USE_POLL) && defined(DEF_RR)
++/*------------------------------------------------------------*/
++/*
++ * fork - as the system's, but in the child there is only the thread that
++ * called it. The library's queues are copied with the rest of the memory:
++ * without this the child would go on running every other thread as well.
++ * The stacks of the others stay allocated, as nobody can say who still
++ * points into them.
++ */
++pid_t fork()
++{
++  extern volatile int n_pthreads;
++  register pthread_t p = mac_pthread_self(), q, next;
++  int pid, child;
++  int was_in_kernel = is_in_kernel;
++
++  SET_KERNEL_FLAG;
++  /* system call 2: the process id in both, and 1 in edx in the child */
++  __asm__ __volatile__(".byte 0x9a\n\t.long 0\n\t.value 7\n\tjnc 1f\n\tnegl %%eax\n\txorl %%edx, %%edx\n1:"
++                       : "=a" (pid), "=d" (child) : "0" (2) : "ecx", "memory", "cc");
++  if (child) {
++    pid = 0;
++    for (q = all.head; q; q = next) {
++      next = q->next[ALL_QUEUE];
++      if (q != p)
++        q->state = T_RETURNED | T_DETACHED;
++      q->next[ALL_QUEUE] = NO_PTHREAD;
++      q->next[PRIMARY_QUEUE] = NO_PTHREAD;
++    }
++    all.head = all.tail = p;
++    ready.head = ready.tail = p;
++    pthread_queue_init(&suspend_q);
++    pthread_queue_init(&p->joinq);
++    pthread_timer.head = pthread_timer.tail = NO_TIMER;
++    p->num_timers = 0;
++    p->state &= ~(T_ASYNCTIMER | T_SYNCTIMER | T_CONDTIMER);
++    p->queue = &ready;
++    n_pthreads = 1;
++    aio_calculate();
++  }
++  if (!was_in_kernel)
++    CLEAR_KERNEL_FLAG;
++  if (pid < 0) {
++    set_errno(-pid);
++    return(-1);
++  }
++  return(pid);
++}
++#endif
+--- a/src/wait.c
++++ b/src/wait.c
+@@ -33,6 +33,7 @@
+ #if defined(SCO5)
+ #include <sys/resource.h>
+ #include <sys/wait.h>
++extern struct sigaction pthread_user_handler[];
+ #endif
+ 
+ #if defined(STACK_CHECK) && defined(SIGNAL_STACK)
+@@ -107,6 +108,15 @@
+  */
+   
+   p = mac_pthread_self();
++  /* A program that ignores SIGCHLD gets none: look again now and then. */
++  if (pthread_user_handler[SIGCHLD].sa_handler == SIG_IGN) {
++    struct timespec again;
++
++    again.ts_sec = 0;
++    again.ts_nsec = 100000000;
++    if (!pthread_timed_sigwait(p, &again, REL_TIME, NULL, NULL))
++      p->state |= T_SYNCTIMER;
++  }
+   sigaddset(&p->sigwaitset, SIGCHLD);
+   p->state &= ~T_RUNNING;
+   p->state |= T_BLOCKED | T_INTR_POINT;
+@@ -119,27 +129,41 @@
+      CLEAR_KERNEL_FLAG;
+   }
+   SET_KERNEL_FLAG;
++  sigdelset(&p->sigwaitset, SIGCHLD);	/* woken by something else, perhaps */
+ }
+ 
+ /*-------------------------------------------------------------
+  * waitpid()
++ * A signal handler that ran while we waited ends the wait with EINTR,
++ * unless the child has gone meanwhile. This used to go on waiting, so
++ * neither an alarm nor the interrupt key got through.
+  */
+ pid_t waitpid(pid_t pid, int *status, int options)
+ {
+   pid_t ret;
++  int error;
+ 
+   SET_KERNEL_FLAG;
+   ret = WAITPID(pid, status, options | WNOHANG);
+-  /* If we are not doing nohang, try again, else return immediately */
+   if (!(options & WNOHANG)) {
+     while (ret == 0) {
+-      /* Wait for a child to terminate.
+-       */
++      set_errno(0);
+       wait_for_child();
++      error = get_errno();
+       ret = WAITPID(pid, status, options | WNOHANG);
++      if (ret == 0 && error == EINTR) {
++        ret = -1;
++        set_errno(EINTR);
++      }
+     }
+   }
++  error = get_errno();
++  /* The system can drop a SIGCHLD once its child has been collected, so
++   * another thread waiting for the same one has to be told here. */
++  if (ret > 0)
++    wait_handle();
+   CLEAR_KERNEL_FLAG;
++  set_errno(error);
+   return(ret);
+ }
+ 

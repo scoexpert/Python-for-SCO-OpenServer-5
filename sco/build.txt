@@ -1,0 +1,88 @@
+Python 3.14.11 for SCO OpenServer 5: sources and settings
+=========================================================
+
+HOST below is the name of the cross compiler, i686-pc-sco3.2v5. Everything is
+compiled for i386 with -O2 -fno-strict-aliasing, and linked statically except
+for SCO's own libsocket, libm and libc.
+
+1. Threads: FSU Pthreads 3.14 (GNU Library General Public License 2)
+   https://fossies.org/linux/misc/old/pthreads-3.14.tar.gz
+   SHA-256 12cf9524718f97d4777e8ab2809a3e3f9df7ecef95818dd33dd8465d74e5cc7a
+
+   patch -p1 < fsu-pthreads-3.14-1-sco507.patch
+   patch -p1 < fsu-pthreads-3.14-2-extra.patch
+   patch -p1 < fsu-pthreads-3.14-3-gcc13.patch
+   bash python-src/fsu-build.sh <source> python-src/fsu-config.h
+
+   The result is lib/libgthreads.a. fsu-build.sh says why each compiler option
+   is needed.
+
+2. OpenSSL 3.5.10
+   https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+   SHA-256 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+
+   As our OpenSSL package, whose repository explains the settings:
+   https://github.com/scoexpert/OpenSSL-for-SCO-OpenServer-5
+   but with threads and with Python's own directory for certificates:
+
+   no-asm threads no-shared no-pic no-module no-engine no-docs no-tests no-apps
+   enable-egd --with-rand-seed=egd --prefix=/usr/local
+   --openssldir=/usr/local/lib/python3.14/ssl -D_REENTRANT
+
+3. SQLite 3.55.0 (sqlite-autoconf-3550000.tar.gz, https://sqlite.org)
+   SHA-256 1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
+
+   -DSQLITE_THREADSAFE=1 -DSQLITE_HOMEGROWN_RECURSIVE_MUTEX
+   -DSQLITE_MAX_PATHLEN=1024 -DSQLITE_OMIT_LOAD_EXTENSION
+   -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE
+   -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_COLUMN_METADATA
+
+4. The others, unchanged, as static libraries
+
+   zlib 1.4       https://zlib.net/zlib-1.4.tar.gz
+                  02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+   bzip2 1.0.8    https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+                  ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+   xz 5.8.5       https://github.com/tukaani-project/xz/releases
+                  7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
+                  --disable-threads --disable-clmul-crc (OpenServer does not
+                  save the registers that checksum uses)
+   zstd 1.6.0     https://github.com/facebook/zstd/releases
+                  2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+                  libzstd.a-nomt, -DDYNAMIC_BMI2=0
+   libffi 3.8.3   https://github.com/libffi/libffi/releases
+                  ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+   ncurses 6.6    https://ftp.gnu.org/gnu/ncurses/ncurses-6.6.tar.gz
+                  355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11
+                  --disable-widec, terminal descriptions from
+                  /opt/nst-ncurses/share/terminfo and then /usr/lib/terminfo
+
+5. Python 3.14.11
+   https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tar.xz
+   SHA-256 700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
+
+   First build the same version for Linux: the cross build runs it.
+
+   patch -p1 < python-3.14.11-sco.patch
+   Copy sco_python.c, sco_time.c, sco_math.c and include/sco-jq-time.h into
+   Python/, and include/sco_python.h into Include/. include/semaphore.h goes
+   into a directory that the compiler searches first, with the include
+   directory of the threads library after it.
+
+   CONFIG_SITE=python-src/config.site MODULE_BUILDTYPE=static
+   ./configure --host=HOST --build=x86_64-linux-gnu
+       --with-build-python=<the Linux build> --prefix=/usr/local
+       --disable-shared --disable-ipv6 --without-ensurepip
+       --disable-test-modules --without-mimalloc --without-readline
+       --with-dbmliborder=gdbm --without-static-libpython
+       --with-openssl=<step 2> --without-c-locale-coercion
+       CPPFLAGS="-DSCO5 ..." LIBS="-lgthreads -lsocket"
+       OPT="-DNDEBUG -O2 -Wall"
+
+   configure links with -lssl -lcrypto and nothing after them, so the threads
+   library has to be put into its copy of libcrypto.a.
+
+6. The package
+   Left out: the tests, IDLE, tkinter, turtle, and the C headers. The settings
+   that sysconfig reports name an OpenServer compiler. Every module is compiled
+   beforehand. The certificates are the curl project's, from Mozilla.

@@ -1,0 +1,1526 @@
+--- a/Include/internal/pycore_gil.h
++++ b/Include/internal/pycore_gil.h
+@@ -19,7 +19,14 @@
+ #undef FORCE_SWITCHING
+ #define FORCE_SWITCHING
+ 
++#ifdef SCO5
++struct _gil_waiter { struct _gil_waiter *next; };
++#endif
++
+ struct _gil_runtime_state {
++#ifdef SCO5
++    struct _gil_waiter *first, *final;      /* in order of arrival; protected by mutex */
++#endif
+ #ifdef Py_GIL_DISABLED
+     /* If this GIL is disabled, enabled == 0.
+ 
+--- a/Include/internal/pycore_pystate.h
++++ b/Include/internal/pycore_pystate.h
+@@ -90,7 +90,7 @@
+    and interpreter state */
+ 
+ #if defined(HAVE_THREAD_LOCAL) && !defined(Py_BUILD_CORE_MODULE)
+-extern _Py_thread_local PyThreadState *_Py_tss_tstate;
++#  define _Py_tss_tstate (*(PyThreadState **)sco_tstate())
+ #endif
+ 
+ #ifndef NDEBUG
+--- a/Include/internal/pycore_time.h
++++ b/Include/internal/pycore_time.h
+@@ -92,19 +92,19 @@
+ } _PyTime_round_t;
+ 
+ 
+-// Convert a time_t to a PyLong.
++// Convert a sco_time64 to a PyLong.
+ // Export for '_testinternalcapi' shared extension
+-PyAPI_FUNC(PyObject*) _PyLong_FromTime_t(time_t sec);
++PyAPI_FUNC(PyObject*) _PyLong_FromTime_t(sco_time64 sec);
+ 
+-// Convert a PyLong to a time_t.
++// Convert a PyLong to a sco_time64.
+ // Export for '_datetime' shared extension
+-PyAPI_FUNC(time_t) _PyLong_AsTime_t(PyObject *obj);
++PyAPI_FUNC(sco_time64) _PyLong_AsTime_t(PyObject *obj);
+ 
+-// Convert a number of seconds, int or float, to time_t.
++// Convert a number of seconds, int or float, to sco_time64.
+ // Export for '_datetime' shared extension.
+ PyAPI_FUNC(int) _PyTime_ObjectToTime_t(
+     PyObject *obj,
+-    time_t *sec,
++    sco_time64 *sec,
+     _PyTime_round_t);
+ 
+ // Convert a number of seconds, int or float, to a timeval structure.
+@@ -113,7 +113,7 @@
+ // Export for '_datetime' shared extension.
+ PyAPI_FUNC(int) _PyTime_ObjectToTimeval(
+     PyObject *obj,
+-    time_t *sec,
++    sco_time64 *sec,
+     long *usec,
+     _PyTime_round_t);
+ 
+@@ -123,7 +123,7 @@
+ // Export for '_testinternalcapi' shared extension.
+ PyAPI_FUNC(int) _PyTime_ObjectToTimespec(
+     PyObject *obj,
+-    time_t *sec,
++    sco_time64 *sec,
+     long *nsec,
+     _PyTime_round_t);
+ 
+@@ -210,14 +210,14 @@
+ 
+ // Convert a timestamp to a number of seconds (secs) and microseconds (us).
+ // us is always positive. This function is similar to _PyTime_AsTimeval()
+-// except that secs is always a time_t type, whereas the timeval structure
++// except that secs is always a sco_time64 type, whereas the timeval structure
+ // uses a C long for tv_sec on Windows.
+ // Raise an exception and return -1 if the conversion overflowed,
+ // return 0 on success.
+ // Export for '_datetime' shared extension.
+ PyAPI_FUNC(int) _PyTime_AsTimevalTime_t(
+     PyTime_t t,
+-    time_t *secs,
++    sco_time64 *secs,
+     int *us,
+     _PyTime_round_t round);
+ 
+@@ -274,12 +274,12 @@
+ // Converts a timestamp to the Gregorian time, using the local time zone.
+ // Return 0 on success, raise an exception and return -1 on error.
+ // Export for '_datetime' shared extension.
+-PyAPI_FUNC(int) _PyTime_localtime(time_t t, struct tm *tm);
++PyAPI_FUNC(int) _PyTime_localtime(sco_time64 t, struct tm *tm);
+ 
+ // Converts a timestamp to the Gregorian time, assuming UTC.
+ // Return 0 on success, raise an exception and return -1 on error.
+ // Export for '_datetime' shared extension.
+-PyAPI_FUNC(int) _PyTime_gmtime(time_t t, struct tm *tm);
++PyAPI_FUNC(int) _PyTime_gmtime(sco_time64 t, struct tm *tm);
+ 
+ 
+ // Get the performance counter: clock with the highest available resolution to
+--- a/Include/longobject.h
++++ b/Include/longobject.h
+@@ -101,7 +101,7 @@
+ #define PyLong_AS_LONG(op) PyLong_AsLong(op)
+ 
+ /* Issue #1983: pid_t can be longer than a C long on some systems */
+-#if !defined(SIZEOF_PID_T) || SIZEOF_PID_T == SIZEOF_INT
++#if !defined(SIZEOF_PID_T) || SIZEOF_PID_T == SIZEOF_SHORT || SIZEOF_PID_T == SIZEOF_INT
+ #define _Py_PARSE_PID "i"
+ #define PyLong_FromPid PyLong_FromLong
+ # if !defined(Py_LIMITED_API) || Py_LIMITED_API+0 >= 0x030d0000
+--- a/Lib/_colorize.py
++++ b/Lib/_colorize.py
+@@ -296,6 +296,8 @@
+         return True
+     if _safe_getenv("TERM") == "dumb":
+         return False
++    if sys.platform.startswith("sco") and (_safe_getenv("TERM") or "").startswith(("ansi", "scoansi")):
++        return False
+ 
+     if not hasattr(file, "fileno"):
+         return False
+--- a/Lib/_pyrepl/unix_console.py
++++ b/Lib/_pyrepl/unix_console.py
+@@ -162,7 +162,7 @@
+         super().__init__(f_in, f_out, term, encoding)
+ 
+         self.pollob = poll()
+-        self.pollob.register(self.input_fd, select.POLLIN)
++        self.pollob.register(self.input_fd, getattr(select, "POLLIN", 1))
+         self.terminfo = terminfo.TermInfo(term or None)
+         self.term = term
+         self.is_apple_terminal = (
+@@ -611,10 +611,12 @@
+             self.__input_fd_set(self.__rawtermstate)
+ 
+     def __enable_bracketed_paste(self) -> None:
+-        os.write(self.output_fd, b"\x1b[?2004h")
++        if not os.environ.get("TERM", "").startswith(("ansi", "scoansi")):
++            os.write(self.output_fd, b"\x1b[?2004h")
+ 
+     def __disable_bracketed_paste(self) -> None:
+-        os.write(self.output_fd, b"\x1b[?2004l")
++        if not os.environ.get("TERM", "").startswith(("ansi", "scoansi")):
++            os.write(self.output_fd, b"\x1b[?2004l")
+ 
+     def __setup_movement(self):
+         """
+--- a/Lib/asyncio/base_events.py
++++ b/Lib/asyncio/base_events.py
+@@ -1419,7 +1419,8 @@
+ 
+                 if local_addr and local_addr[0] not in (0, '\x00'):
+                     try:
+-                        if stat.S_ISSOCK(os.stat(local_addr).st_mode):
++                        mode = os.stat(local_addr).st_mode
++                        if stat.S_ISSOCK(mode) or (sys.platform.startswith('sco') and stat.S_ISFIFO(mode)):
+                             os.remove(local_addr)
+                     except FileNotFoundError:
+                         pass
+--- a/Lib/asyncio/unix_events.py
++++ b/Lib/asyncio/unix_events.py
+@@ -298,7 +298,8 @@
+             # Check for abstract socket. `str` and `bytes` paths are supported.
+             if path[0] not in (0, '\x00'):
+                 try:
+-                    if stat.S_ISSOCK(os.stat(path).st_mode):
++                    mode = os.stat(path).st_mode
++                    if stat.S_ISSOCK(mode) or (sys.platform.startswith('sco') and stat.S_ISFIFO(mode)):
+                         os.remove(path)
+                 except FileNotFoundError:
+                     pass
+@@ -668,7 +669,7 @@
+             sys.platform in {"darwin", "ios", "tvos", "watchos", "sunos5"}
+             and is_fifo and pipe_stat.st_nlink > 0)
+         if is_socket or (is_fifo
+-                         and not sys.platform.startswith("aix")
++                         and not sys.platform.startswith(("aix", "sco"))
+                          and not is_named_fifo_without_close_event):
+             # only start reading when connection_made() has been called
+             self._loop.call_soon(self._loop._add_reader,
+@@ -848,7 +849,7 @@
+ 
+     def _start(self, args, shell, stdin, stdout, stderr, bufsize, **kwargs):
+         stdin_w = None
+-        if stdin == subprocess.PIPE and sys.platform.startswith('aix'):
++        if stdin == subprocess.PIPE and sys.platform.startswith(('aix', 'sco')):
+             # Use a socket pair for stdin on AIX, since it does not
+             # support selecting read events on the write end of a
+             # socket (which we use in order to detect closing of the
+--- a/Lib/concurrent/futures/process.py
++++ b/Lib/concurrent/futures/process.py
+@@ -54,6 +54,7 @@
+ import multiprocessing.connection
+ from multiprocessing.queues import Queue
+ import threading
++import time
+ import weakref
+ from functools import partial
+ import itertools
+@@ -374,6 +375,10 @@
+ 
+                 process_exited = result_item.exit_pid is not None
+                 if process_exited:
++                    for _ in range(1000):
++                        if result_item.exit_pid in self.processes:
++                            break
++                        time.sleep(0.01)
+                     p = self.processes.pop(result_item.exit_pid)
+                     p.join()
+ 
+--- a/Makefile.pre.in
++++ b/Makefile.pre.in
+@@ -490,6 +490,9 @@
+ 		Python/pystate.o \
+ 		Python/pythonrun.o \
+ 		Python/pytime.o \
++		Python/sco_python.o \
++		Python/sco_time.o \
++		Python/sco_math.o \
+ 		Python/qsbr.o \
+ 		Python/bootstrap_hash.o \
+ 		Python/specialize.o \
+--- a/Modules/_cursesmodule.c
++++ b/Modules/_cursesmodule.c
+@@ -3656,6 +3656,9 @@
+     }
+ 
+     curses_initscr_called = curses_setupterm_called = TRUE;
++#ifdef SCO5
++    use_legacy_coding(2);
++#endif
+ 
+     PyObject *module_dict = PyModule_GetDict(module); // borrowed
+     if (module_dict == NULL) {
+--- a/Modules/_datetimemodule.c
++++ b/Modules/_datetimemodule.c
+@@ -3294,7 +3294,7 @@
+ date_fromtimestamp(PyObject *cls, PyObject *obj)
+ {
+     struct tm tm;
+-    time_t t;
++    sco_time64 t;
+ 
+     if (_PyTime_ObjectToTime_t(obj, &t, _PyTime_ROUND_FLOOR) == -1)
+         return NULL;
+@@ -5450,7 +5450,7 @@
+ 
+ /* TM_FUNC is the shared type of _PyTime_localtime() and
+  * _PyTime_gmtime(). */
+-typedef int (*TM_FUNC)(time_t timer, struct tm*);
++typedef int (*TM_FUNC)(sco_time64 timer, struct tm*);
+ 
+ /* As of version 2015f max fold in IANA database is
+  * 23 hours at 1969-09-30 13:00:00 in Kwajalein. */
+@@ -5479,12 +5479,12 @@
+ local(long long u)
+ {
+     struct tm local_time;
+-    time_t t;
++    sco_time64 t;
+     u -= epoch;
+     t = u;
+     if (t != u) {
+         PyErr_SetString(PyExc_OverflowError,
+-        "timestamp out of range for platform time_t");
++        "timestamp out of range for platform sco_time64");
+         return -1;
+     }
+     if (_PyTime_localtime(t, &local_time) != 0)
+@@ -5498,11 +5498,11 @@
+ }
+ 
+ /* Internal helper.
+- * Build datetime from a time_t and a distinct count of microseconds.
++ * Build datetime from a sco_time64 and a distinct count of microseconds.
+  * Pass localtime or gmtime for f, to control the interpretation of timet.
+  */
+ static PyObject *
+-datetime_from_timet_and_us(PyObject *cls, TM_FUNC f, time_t timet, int us,
++datetime_from_timet_and_us(PyObject *cls, TM_FUNC f, sco_time64 timet, int us,
+                            PyObject *tzinfo)
+ {
+     struct tm tm;
+@@ -5577,7 +5577,7 @@
+ datetime_from_timestamp(PyObject *cls, TM_FUNC f, PyObject *timestamp,
+                         PyObject *tzinfo)
+ {
+-    time_t timet;
++    sco_time64 timet;
+     long us;
+ 
+     if (_PyTime_ObjectToTimeval(timestamp,
+@@ -5599,7 +5599,7 @@
+         return NULL;
+     }
+ 
+-    time_t secs;
++    sco_time64 secs;
+     int us;
+ 
+     if (_PyTime_AsTimevalTime_t(ts, &secs, &us, _PyTime_ROUND_FLOOR) < 0)
+@@ -6595,7 +6595,7 @@
+ }
+ 
+ static PyObject *
+-local_timezone_from_timestamp(time_t timestamp)
++local_timezone_from_timestamp(sco_time64 timestamp)
+ {
+     PyObject *result = NULL;
+     PyObject *delta;
+@@ -6664,7 +6664,7 @@
+ static PyObject *
+ local_timezone(PyDateTime_DateTime *utc_time)
+ {
+-    time_t timestamp;
++    sco_time64 timestamp;
+     PyObject *delta;
+     PyObject *one_second;
+     PyObject *seconds;
+@@ -6706,7 +6706,7 @@
+ local_timezone_from_local(PyDateTime_DateTime *local_dt)
+ {
+     long long seconds, seconds2;
+-    time_t timestamp;
++    sco_time64 timestamp;
+     int fold = DATE_GET_FOLD(local_dt);
+     seconds = local_to_seconds(GET_YEAR(local_dt),
+                                GET_MONTH(local_dt),
+--- a/Modules/_io/fileio.c
++++ b/Modules/_io/fileio.c
+@@ -412,7 +412,7 @@
+ #ifdef MS_WINDOWS
+                 self->fd = _wopen(widename, flags, 0666);
+ #else
+-                self->fd = open(name, flags, 0666);
++                self->fd = sco_open(name, flags, 0666);
+ #endif
+                 Py_END_ALLOW_THREADS
+             } while (self->fd < 0 && errno == EINTR &&
+--- a/Modules/_ssl.c
++++ b/Modules/_ssl.c
+@@ -659,6 +659,15 @@
+ 
+     // ERR functions are thread local, no need to lock them.
+     e = ERR_peek_last_error();
++#ifdef SCO5
++    if (ERR_GET_LIB(e) == ERR_LIB_SYS) {
++        unsigned long first = ERR_peek_error();
++        if (ERR_GET_LIB(first) == ERR_LIB_SSL &&
++                ERR_GET_REASON(first) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
++            e = first;
++        }
++    }
++#endif
+ 
+     if (sslsock->ssl != NULL) {
+         err = sslsock->err;
+--- a/Modules/faulthandler.c
++++ b/Modules/faulthandler.c
+@@ -72,7 +72,7 @@
+     {SIGSEGV, 0, "Segmentation fault", }
+ };
+ static const size_t faulthandler_nsignals = \
+-    Py_ARRAY_LENGTH(faulthandler_handlers);
++    sizeof(faulthandler_handlers) / sizeof(faulthandler_handlers[0]);
+ 
+ #ifdef FAULTHANDLER_USE_ALT_STACK
+ #  define stack _PyRuntime.faulthandler.stack
+@@ -905,6 +905,12 @@
+         errno = save_errno;
+ 
+         /* call the previous signal handler */
++#ifdef SCO5
++        if (user->previous.sa_handler != SIG_DFL && user->previous.sa_handler != SIG_IGN) {
++            user->previous.sa_handler(signum);
++        }
++        else
++#endif
+         raise(signum);
+ 
+         save_errno = errno;
+--- a/Modules/fcntlmodule.c
++++ b/Modules/fcntlmodule.c
+@@ -343,7 +343,7 @@
+         l.l_whence = l.l_start = l.l_len = 0;
+         do {
+             Py_BEGIN_ALLOW_THREADS
+-            ret = fcntl(fd, (code & LOCK_NB) ? F_SETLK : F_SETLKW, &l);
++            ret = (code & LOCK_NB) ? sco_lock(fd, &l) : sco_lock_wait(fd, &l);
+             Py_END_ALLOW_THREADS
+         } while (ret == -1 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+     }
+@@ -447,7 +447,7 @@
+         l.l_whence = whence;
+         do {
+             Py_BEGIN_ALLOW_THREADS
+-            ret = fcntl(fd, (code & LOCK_NB) ? F_SETLK : F_SETLKW, &l);
++            ret = (code & LOCK_NB) ? sco_lock(fd, &l) : sco_lock_wait(fd, &l);
+             Py_END_ALLOW_THREADS
+         } while (ret == -1 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+     }
+--- a/Modules/getpath.py
++++ b/Modules/getpath.py
+@@ -486,6 +486,10 @@
+ 
+ # If we do not have the executable's directory, we can calculate it.
+ # This is the directory used to find prefix/exec_prefix if necessary.
++if (not executable_dir and real_executable and PREFIX
++    and any(isfile(joinpath(PREFIX, p)) for p in STDLIB_LANDMARKS)
++    and realpath(joinpath(PREFIX, 'bin', f'python{VERSION_MAJOR}.{VERSION_MINOR}')) == real_executable):
++    executable_dir = joinpath(PREFIX, 'bin')
+ if not executable_dir and real_executable:
+     executable_dir = real_executable_dir = dirname(real_executable)
+ 
+--- a/Modules/posixmodule.c
++++ b/Modules/posixmodule.c
+@@ -2852,7 +2852,12 @@
+ 
+     Py_BEGIN_ALLOW_THREADS
+     if (path->fd != -1)
++    {
+         result = FSTAT(path->fd, &st);
++#ifdef SCO5
++        if (result == 0) sco_socket_mode(path->fd, &st);
++#endif
++    }
+ #ifdef MS_WINDOWS
+     else if (follow_symlinks)
+         result = win32_stat(path->wide, &st);
+@@ -3449,7 +3454,7 @@
+ /*[clinic end generated code: output=c424d2e9d1cd636a input=9ff5a58b08115c55]*/
+ {
+ 
+-    long size = sysconf(_SC_TTY_NAME_MAX);
++    long size = 256;
+     if (size == -1) {
+         return posix_error();
+     }
+@@ -3457,7 +3462,15 @@
+     if (buffer == NULL) {
+         return PyErr_NoMemory();
+     }
+-    int ret = ttyname_r(fd, buffer, size);
++    /* SCO's ttyname_r() returns a char *, not an error number */
++    int ret = 0;
++    char *name = ttyname(fd);
++    if (name == NULL)
++        ret = errno ? errno : ENOTTY;
++    else {
++        strncpy(buffer, name, size - 1);
++        buffer[size - 1] = 0;
++    }
+     if (ret != 0) {
+         PyMem_RawFree(buffer);
+         errno = ret;
+@@ -5807,6 +5820,17 @@
+ #else
+         result = mkdir(path->narrow, mode);
+ #endif
++#ifdef SCO5
++    if (result < 0 && errno == ENOENT) {
++        struct stat st;
++        if (stat(path->narrow, &st) == 0) {
++            errno = EEXIST;
++        }
++        else {
++            errno = ENOENT;
++        }
++    }
++#endif
+     Py_END_ALLOW_THREADS
+ 
+ #if HAVE_MKDIRAT
+@@ -6582,6 +6606,16 @@
+ 
+ #endif
+ 
++/* a file's times have 32 bits on the disk */
++static int
++sco_file_time(sco_time64 t)
++{
++    if (t == (time_t)t)
++        return 0;
++    PyErr_SetString(PyExc_OverflowError, "timestamp out of range for a file");
++    return -1;
++}
++
+ static int
+ split_py_long_to_s_and_ns(PyObject *module, PyObject *py_long, time_t *s, long *ns)
+ {
+@@ -6596,9 +6630,12 @@
+                      _PyType_Name(Py_TYPE(py_long)), _PyType_Name(Py_TYPE(divmod)));
+         goto exit;
+     }
+-    *s = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
+-    if ((*s == -1) && PyErr_Occurred())
++    sco_time64 s64 = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
++    if ((s64 == -1) && PyErr_Occurred())
+         goto exit;
++    if (sco_file_time(s64) < 0)
++        goto exit;
++    *s = (time_t)s64;
+     *ns = PyLong_AsLong(PyTuple_GET_ITEM(divmod, 1));
+     if ((*ns == -1) && PyErr_Occurred())
+         goto exit;
+@@ -6671,7 +6708,7 @@
+     }
+ 
+     if (times != Py_None) {
+-        time_t a_sec, m_sec;
++        sco_time64 a_sec, m_sec;
+         long a_nsec, m_nsec;
+         if (!PyTuple_CheckExact(times) || (PyTuple_Size(times) != 2)) {
+             PyErr_SetString(PyExc_TypeError,
+@@ -6686,6 +6723,9 @@
+                                      &m_sec, &m_nsec, _PyTime_ROUND_FLOOR) == -1) {
+             return NULL;
+         }
++        if (sco_file_time(a_sec) < 0 || sco_file_time(m_sec) < 0) {
++            return NULL;
++        }
+         utime.atime_s = a_sec;
+         utime.atime_ns = a_nsec;
+         utime.mtime_s = m_sec;
+@@ -8981,14 +9021,20 @@
+     if (slave_name == NULL)
+         goto posix_error;
+ 
++#ifdef SCO5
++    slave_fd = sco_open_slave(slave_name);
++    if (slave_fd == -1 || _Py_set_inheritable(slave_fd, 0, NULL) < 0)
++        goto posix_error;
++#else
+     slave_fd = _Py_open(slave_name, O_RDWR | O_NOCTTY); /* open slave */
+     if (slave_fd == -1)
+         goto error;
++#endif
+ 
+     if (_Py_set_inheritable(master_fd, 0, NULL) < 0)
+         goto posix_error;
+ 
+-#if !defined(__CYGWIN__) && !defined(__ANDROID__) && !defined(HAVE_DEV_PTC)
++#if !defined(__CYGWIN__) && !defined(__ANDROID__) && !defined(HAVE_DEV_PTC) && !defined(SCO5)
+     // Pushing "ptem" makes the slave a terminal, which a session leader
+     // without a controlling terminal then acquires as one despite O_NOCTTY.
+     // Note whether we already had one, so a new one can be disowned below.
+@@ -11272,7 +11318,7 @@
+             }
+         } else
+ #endif /* HAVE_OPENAT */
+-            fd = open(path->narrow, flags, mode);
++            fd = sco_open(path->narrow, flags, mode);
+ #endif /* !MS_WINDOWS */
+         Py_END_ALLOW_THREADS
+     } while (fd < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+@@ -12212,6 +12258,9 @@
+     do {
+         Py_BEGIN_ALLOW_THREADS
+         res = FSTAT(fd, &st);
++#ifdef SCO5
++        if (res == 0) sco_socket_mode(fd, &st);
++#endif
+         Py_END_ALLOW_THREADS
+     } while (res != 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+     if (res != 0) {
+@@ -15469,6 +15518,11 @@
+     {
+         struct winsize w;
+         if (ioctl(fd, TIOCGWINSZ, &w))
++#ifdef SCO5
++        if (errno == EINVAL && isatty(fd))
++            w.ws_row = w.ws_col = 0;
++        else
++#endif
+             return PyErr_SetFromErrno(PyExc_OSError);
+         columns = w.ws_col;
+         lines = w.ws_row;
+@@ -15541,6 +15595,8 @@
+     ncpu = 0;
+ # endif
+ 
++#elif defined(SCO5)
++    ncpu = sco_cpu_count();
+ #elif defined(__hpux)
+     ncpu = mpctl(MPC_GETNUMSPUS, NULL, NULL);
+ 
+--- a/Modules/socketmodule.c
++++ b/Modules/socketmodule.c
+@@ -1453,6 +1453,10 @@
+         Py_RETURN_NONE;
+     }
+ 
++#ifdef SCO5
++    if (addr->sa_family == 0)
++        return PyUnicode_FromString("");
++#endif
+     switch (addr->sa_family) {
+ 
+     case AF_INET:
+@@ -1918,6 +1922,9 @@
+ 
+             /* including the tailing NUL */
+             *len_ret = path.len + offsetof(struct sockaddr_un, sun_path) + 1;
++#ifdef SCO5
++            *len_ret = sizeof(struct sockaddr_un);
++#endif
+         }
+         addr->sun_family = s->sock_family;
+         memcpy(addr->sun_path, path.buf, path.len);
+@@ -3595,6 +3602,9 @@
+         Py_END_ALLOW_THREADS
+         /* bpo-30319: The peer can already have closed the connection.
+            Python ignores ECONNRESET on close(). */
++#ifdef SCO5
++        if (res < 0 && errno == ENOTCONN) res = 0;
++#endif
+         if (res < 0 && errno != ECONNRESET) {
+             return s->errorhandler();
+         }
+@@ -6470,6 +6480,9 @@
+     Py_END_ALLOW_THREADS
+     /* bpo-30319: The peer can already have closed the connection.
+        Python ignores ECONNRESET on close(). */
++#ifdef SCO5
++    if (res < 0 && errno == ENOTCONN) res = 0;
++#endif
+     if (res < 0 && !CHECK_ERRNO(ECONNRESET)) {
+         return set_error();
+     }
+@@ -7025,6 +7038,9 @@
+         goto err;
+     for (res = res0; res; res = res->ai_next) {
+         PyObject *single;
++#ifdef SCO5
++        if (res->ai_family != AF_INET) continue;
++#endif
+         PyObject *addr =
+             makesockaddr(-1, res->ai_addr, res->ai_addrlen, protocol);
+         if (addr == NULL)
+@@ -7043,6 +7059,12 @@
+         }
+         Py_DECREF(single);
+     }
++#ifdef SCO5
++    if (PyList_GET_SIZE(all) == 0) {
++        set_gaierror(get_module_state(self), EAI_NONAME);
++        goto err;
++    }
++#endif
+     Py_XDECREF(idna);
+     Py_XDECREF(pstr);
+     if (res0)
+@@ -7763,6 +7785,10 @@
+     /* Reserved for X.25 project */
+     ADD_INT_MACRO(m, AF_X25);
+ #endif
++#ifndef AF_INET6
++    /* there is no IPv6 (socket.has_ipv6 says so), but asyncio and many others compare with the name */
++    ADD_INT_CONST(m, "AF_INET6", 28);
++#endif
+ #ifdef AF_INET6
+     ADD_INT_MACRO(m, AF_INET6); /* IP version 6 */
+ #endif
+--- a/Modules/termios.c
++++ b/Modules/termios.c
+@@ -11,7 +11,9 @@
+ 
+ #include <string.h>               // memset()
+ #include <sys/ioctl.h>
++#include <errno.h>
+ #include <termios.h>
++#include <unistd.h>
+ #include <unistd.h>               // _POSIX_VDISABLE
+ 
+ // On QNX 6, struct termio must be declared by including sys/termio.h
+@@ -425,6 +427,12 @@
+     Py_BEGIN_ALLOW_THREADS
+     r = ioctl(fd, TIOCGWINSZ, &w);
+     Py_END_ALLOW_THREADS
++#ifdef SCO5
++    if (r == -1 && errno == EINVAL && isatty(fd)) {
++        w.ws_row = w.ws_col = 0;
++        r = 0;
++    }
++#endif
+ 
+     if (r == -1) {
+         return PyErr_SetFromErrno(state->TermiosError);
+@@ -520,7 +528,12 @@
+     struct winsize w;
+     /* Get the old winsize because it might have
+        more fields such as xpixel, ypixel. */
++#ifdef SCO5
++    memset(&w, 0, sizeof w);
++    if (ioctl(fd, TIOCGWINSZ, &w) == -1 && !(errno == EINVAL && isatty(fd))) {
++#else
+     if (ioctl(fd, TIOCGWINSZ, &w) == -1) {
++#endif
+         return PyErr_SetFromErrno(state->TermiosError);
+     }
+ 
+--- a/Modules/timemodule.c
++++ b/Modules/timemodule.c
+@@ -456,7 +456,7 @@
+ static PyObject *
+ tmtotuple(time_module_state *state, struct tm *p
+ #ifndef HAVE_STRUCT_TM_TM_ZONE
+-        , const char *zone, time_t gmtoff
++        , const char *zone, sco_time64 gmtoff
+ #endif
+ )
+ {
+@@ -505,10 +505,10 @@
+    Returns non-zero on success (parallels PyArg_ParseTuple).
+ */
+ static int
+-parse_time_t_args(PyObject *args, const char *format, time_t *pwhen)
++parse_time_t_args(PyObject *args, const char *format, sco_time64 *pwhen)
+ {
+     PyObject *ot = NULL;
+-    time_t whent;
++    sco_time64 whent;
+ 
+     if (!PyArg_ParseTuple(args, format, &ot))
+         return 0;
+@@ -526,7 +526,7 @@
+ static PyObject *
+ time_gmtime(PyObject *module, PyObject *args)
+ {
+-    time_t when;
++    sco_time64 when;
+     struct tm buf;
+ 
+     if (!parse_time_t_args(args, "|O:gmtime", &when))
+@@ -544,8 +544,9 @@
+ #endif
+ }
+ 
+-#ifndef HAVE_TIMEGM
+-static time_t
++#define timegm sco_py_timegm
++#if 0
++static sco_time64
+ timegm(struct tm *p)
+ {
+     /* XXX: the following implementation will not work for tm_year < 1970.
+@@ -570,7 +571,7 @@
+ static PyObject *
+ time_localtime(PyObject *module, PyObject *args)
+ {
+-    time_t when;
++    sco_time64 when;
+     struct tm buf;
+ 
+     if (!parse_time_t_args(args, "|O:localtime", &when))
+@@ -585,7 +586,7 @@
+     {
+         struct tm local = buf;
+         char zone[100];
+-        time_t gmtoff;
++        sco_time64 gmtoff;
+         strftime(zone, sizeof(zone), "%Z", &buf);
+         gmtoff = timegm(&buf) - when;
+         return tmtotuple(state, &local, zone, gmtoff);
+@@ -776,7 +777,7 @@
+ #define time_strlen wcslen
+ #else
+ #define time_char char
+-#define format_time strftime
++#define format_time sco_py_strftime
+ #define time_strlen strlen
+ #endif
+ 
+@@ -883,7 +884,7 @@
+ 
+     time_module_state *state = get_time_state(module);
+     if (tup == NULL) {
+-        time_t tt = time(NULL);
++        sco_time64 tt = time(NULL);
+         if (_PyTime_localtime(tt, &buf) != 0)
+             return NULL;
+     }
+@@ -1042,7 +1043,7 @@
+ 
+     time_module_state *state = get_time_state(module);
+     if (tup == NULL) {
+-        time_t tt = time(NULL);
++        sco_time64 tt = time(NULL);
+         if (_PyTime_localtime(tt, &buf) != 0)
+             return NULL;
+     }
+@@ -1065,7 +1066,7 @@
+ static PyObject *
+ time_ctime(PyObject *self, PyObject *args)
+ {
+-    time_t tt;
++    sco_time64 tt;
+     struct tm buf;
+     if (!parse_time_t_args(args, "|O:ctime", &tt))
+         return NULL;
+@@ -1086,7 +1087,7 @@
+ time_mktime(PyObject *module, PyObject *tm_tuple)
+ {
+     struct tm tm;
+-    time_t tt;
++    sco_time64 tt;
+ 
+     time_module_state *state = get_time_state(module);
+     if (!gettmarg(state, tm_tuple, &tm,
+@@ -1125,11 +1126,11 @@
+ #endif
+ 
+     tm.tm_wday = -1;  /* sentinel; original value ignored */
+-    tt = mktime(&tm);
++    tt = sco_py_mktime(&tm);
+ 
+     /* Return value of -1 does not necessarily mean an error, but tm_wday
+      * cannot remain set to -1 if mktime succeeded. */
+-    if (tt == (time_t)(-1)
++    if (tt == (sco_time64)(-1)
+         /* Return value of -1 does not necessarily mean an error, but
+          * tm_wday cannot remain set to -1 if mktime succeeded. */
+         && tm.tm_wday == -1)
+@@ -1776,8 +1777,8 @@
+ #endif
+ }
+ 
+-static time_t
+-get_gmtoff(time_t t, struct tm *p)
++static sco_time64
++get_gmtoff(sco_time64 t, struct tm *p)
+ {
+ #ifdef HAVE_STRUCT_TM_TM_ZONE
+     return p->tm_gmtoff;
+@@ -1853,12 +1854,12 @@
+         return -1;
+     }
+ #else // !HAVE_DECL_TZNAME
+-    static const time_t YEAR = (365 * 24 + 6) * 3600;
+-    time_t t;
++    static const sco_time64 YEAR = (365 * 24 + 6) * 3600;
++    sco_time64 t;
+     struct tm p;
+-    time_t janzone_t, julyzone_t;
++    sco_time64 janzone_t, julyzone_t;
+     char janname[10], julyname[10];
+-    t = (time((time_t *)0) / YEAR) * YEAR;
++    t = (time(NULL) / YEAR) * YEAR;
+     _PyTime_localtime(t, &p);
+     get_zone(janname, 9, &p);
+     janzone_t = -get_gmtoff(t, &p);
+@@ -2119,8 +2120,8 @@
+ 
+ #if defined(__linux__) && !defined(__GLIBC__)
+     struct tm tm;
+-    const time_t zero = 0;
+-    if (gmtime_r(&zero, &tm) != NULL)
++    const sco_time64 zero = 0;
++    if (sco_py_gmtime(&zero, &tm) != NULL)
+         utc_string = tm.tm_zone;
+ #endif
+ 
+--- a/Objects/complexobject.c
++++ b/Objects/complexobject.c
+@@ -202,7 +202,7 @@
+             r.real = r.imag = 0.0;
+         }
+         else {
+-            const double ratio = b.imag / b.real;
++            const volatile double ratio = b.imag / b.real;
+             const double denom = b.real + b.imag * ratio;
+             r.real = (a.real + a.imag * ratio) / denom;
+             r.imag = (a.imag - a.real * ratio) / denom;
+@@ -210,7 +210,7 @@
+     }
+     else if (abs_bimag >= abs_breal) {
+         /* divide tops and bottom by b.imag */
+-        const double ratio = b.real / b.imag;
++        const volatile double ratio = b.real / b.imag;
+         const double denom = b.real * ratio + b.imag;
+         assert(b.imag != 0.0);
+         r.real = (a.real * ratio + a.imag) / denom;
+@@ -274,14 +274,14 @@
+             r.real = r.imag = 0.0;
+         }
+         else {
+-            const double ratio = b.imag / b.real;
++            const volatile double ratio = b.imag / b.real;
+             const double denom = b.real + b.imag * ratio;
+             r.real = a / denom;
+             r.imag = (-a * ratio) / denom;
+         }
+     }
+     else if (abs_bimag >= abs_breal) {
+-        const double ratio = b.real / b.imag;
++        const volatile double ratio = b.real / b.imag;
+         const double denom = b.real * ratio + b.imag;
+         assert(b.imag != 0.0);
+         r.real = (a * ratio) / denom;
+--- a/Objects/unicodeobject.c
++++ b/Objects/unicodeobject.c
+@@ -2868,7 +2868,11 @@
+     }
+ 
+     int sizemod = 0;
+-    if (*f == 'l') {
++    if (*f == 'L') {
++        sizemod = F_LONGLONG;
++        ++f;
++    }
++    else if (*f == 'l') {
+         if (f[1] == 'l') {
+             sizemod = F_LONGLONG;
+             f += 2;
+--- a/Python/bootstrap_hash.c
++++ b/Python/bootstrap_hash.c
+@@ -495,6 +495,23 @@
+ 
+ #ifdef MS_WINDOWS
+     return win32_urandom((unsigned char *)buffer, size, raise);
++#elif defined(SCO5)
++    /* no /dev/urandom: the entropy daemon for os.urandom(), sco_python.c */
++    if (!blocking) {
++        sco_random_weak(buffer, (size_t)size);
++        return 0;
++    }
++    if (sco_random_strong(buffer, (size_t)size) < 0) {
++        if (raise) {
++            if (errno == EMFILE || errno == ENFILE || errno == EINTR)
++                PyErr_SetFromErrno(PyExc_OSError);
++            else
++                PyErr_SetString(PyExc_NotImplementedError,
++                                "no random numbers: is the entropy daemon running (/etc/egd-pool)?");
++        }
++        return -1;
++    }
++    return 0;
+ #else
+ 
+ #if defined(PY_GETRANDOM) || defined(PY_GETENTROPY)
+--- a/Python/ceval.c
++++ b/Python/ceval.c
+@@ -490,7 +490,7 @@
+ #if _Py_STACK_GROWS_DOWN
+     uintptr_t top_addr = _Py_SIZE_ROUND_UP(sp + 8*sizeof(void*), SYSTEM_PAGE_SIZE);
+     *top = top_addr;
+-    *base = top_addr - Py_C_STACK_SIZE;
++    *base = top_addr - sco_stack_size();
+ #  else
+     uintptr_t base_addr = _Py_SIZE_ROUND_DOWN(sp - 8*sizeof(void*), SYSTEM_PAGE_SIZE);
+     *base = base_addr;
+--- a/Python/ceval_gil.c
++++ b/Python/ceval_gil.c
+@@ -162,6 +162,9 @@
+ 
+ static void create_gil(struct _gil_runtime_state *gil)
+ {
++#ifdef SCO5
++    gil->first = gil->final = NULL;
++#endif
+     MUTEX_INIT(gil->mutex);
+ #ifdef FORCE_SWITCHING
+     MUTEX_INIT(gil->switch_mutex);
+@@ -199,6 +202,19 @@
+ }
+ #endif
+ 
++#ifdef SCO5
++static void
++sco_gil_leave(struct _gil_runtime_state *gil, struct _gil_waiter *me)
++{
++    struct _gil_waiter **w, *before = NULL;
++    for (w = &gil->first; *w && *w != me; w = &(*w)->next) before = *w;
++    if (*w) {
++        *w = me->next;
++        if (gil->final == me) gil->final = before;
++    }
++}
++#endif
++
+ static inline void
+ drop_gil_impl(PyThreadState *tstate, struct _gil_runtime_state *gil)
+ {
+@@ -208,7 +224,11 @@
+     if (tstate != NULL) {
+         tstate->holds_gil = 0;
+     }
++#ifdef SCO5
++    pthread_cond_broadcast(&gil->cond);
++#else
+     COND_SIGNAL(gil->cond);
++#endif
+     MUTEX_UNLOCK(gil->mutex);
+ }
+ 
+@@ -321,7 +341,14 @@
+     MUTEX_LOCK(gil->mutex);
+ 
+     int drop_requested = 0;
++#ifdef SCO5
++    struct _gil_waiter me = { NULL };
++    if (gil->first) gil->final->next = &me; else gil->first = &me;
++    gil->final = &me;
++    while (_Py_atomic_load_int_relaxed(&gil->locked) || gil->first != &me) {
++#else
+     while (_Py_atomic_load_int_relaxed(&gil->locked)) {
++#endif
+         unsigned long saved_switchnum = gil->switch_number;
+ 
+         unsigned long interval = _Py_atomic_load_ulong_relaxed(&gil->interval);
+@@ -340,6 +367,9 @@
+             PyThreadState *holder_tstate =
+                 (PyThreadState*)_Py_atomic_load_ptr_relaxed(&gil->last_holder);
+             if (_PyThreadState_MustExit(tstate)) {
++#ifdef SCO5
++                sco_gil_leave(gil, &me);
++#endif
+                 MUTEX_UNLOCK(gil->mutex);
+                 // gh-96387: If the loop requested a drop request in a previous
+                 // iteration, reset the request. Otherwise, drop_gil() can
+@@ -372,6 +402,9 @@
+     }
+ #endif
+ 
++#ifdef SCO5
++    sco_gil_leave(gil, &me);
++#endif
+ #ifdef FORCE_SWITCHING
+     /* This mutex must be taken before modifying gil->last_holder:
+        see drop_gil(). */
+--- a/Python/fileutils.c
++++ b/Python/fileutils.c
+@@ -2779,7 +2779,7 @@
+ {
+ /* bpo-41462: On VxWorks, ioctl(FIONBIO) only works on sockets.
+    Use fcntl() instead. */
+-#if defined(HAVE_SYS_IOCTL_H) && defined(FIONBIO) && !defined(__VXWORKS__)
++#if defined(HAVE_SYS_IOCTL_H) && defined(FIONBIO) && !defined(__VXWORKS__) && !defined(SCO5)
+     int arg = !blocking;
+     if (ioctl(fd, FIONBIO, &arg) < 0)
+         goto error;
+--- a/Python/import.c
++++ b/Python/import.c
+@@ -830,7 +830,7 @@
+ */
+ 
+ #ifdef HAVE_THREAD_LOCAL
+-_Py_thread_local const char *pkgcontext = NULL;
++#define pkgcontext (*sco_pkgcontext())
+ # undef PKGCONTEXT
+ # define PKGCONTEXT pkgcontext
+ #endif
+--- a/Python/initconfig.c
++++ b/Python/initconfig.c
+@@ -2415,7 +2415,7 @@
+     const char *loc = setlocale(LC_CTYPE, NULL);
+     if (loc != NULL) {
+         /* surrogateescape is the default in the legacy C and POSIX locales */
+-        if (strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0) {
++        if (sco_c_locale(loc)) {
+             return L"surrogateescape";
+         }
+ 
+--- a/Python/preconfig.c
++++ b/Python/preconfig.c
+@@ -655,8 +655,7 @@
+         /* The C locale and the POSIX locale enable the UTF-8 Mode (PEP 540) */
+         const char *ctype_loc = setlocale(LC_CTYPE, NULL);
+         if (ctype_loc != NULL
+-           && (strcmp(ctype_loc, "C") == 0
+-               || strcmp(ctype_loc, "POSIX") == 0))
++           && sco_c_locale(ctype_loc))
+         {
+             config->utf8_mode = 1;
+         }
+--- a/Python/pylifecycle.c
++++ b/Python/pylifecycle.c
+@@ -209,7 +209,7 @@
+      *                 we may also want to check for that explicitly.
+      */
+     const char *ctype_loc = setlocale(LC_CTYPE, NULL);
+-    return ctype_loc != NULL && strcmp(ctype_loc, "C") == 0;
++    return ctype_loc != NULL && sco_c_locale(ctype_loc);
+ #else
+     /* Windows uses code pages instead of locales, so no locale is legacy */
+     return 0;
+--- a/Python/pystate.c
++++ b/Python/pystate.c
+@@ -68,7 +68,7 @@
+ 
+ 
+ #ifdef HAVE_THREAD_LOCAL
+-_Py_thread_local PyThreadState *_Py_tss_tstate = NULL;
++/* sco_python.c */
+ #endif
+ 
+ static inline PyThreadState *
+--- a/Python/pytime.c
++++ b/Python/pytime.c
+@@ -39,18 +39,18 @@
+ #define NS_TO_US (1000)
+ #define NS_TO_100NS (100)
+ 
+-#if SIZEOF_TIME_T == SIZEOF_LONG_LONG
+-#  define PY_TIME_T_MAX LLONG_MAX
+-#  define PY_TIME_T_MIN LLONG_MIN
+-#elif SIZEOF_TIME_T == SIZEOF_LONG
+-#  define PY_TIME_T_MAX LONG_MAX
+-#  define PY_TIME_T_MIN LONG_MIN
++#if SIZEOF_LONG_LONG == SIZEOF_LONG_LONG
++#  define PY_SCO_TIME_MAX LLONG_MAX
++#  define PY_SCO_TIME_MIN LLONG_MIN
++#elif SIZEOF_LONG_LONG == SIZEOF_LONG
++#  define PY_SCO_TIME_MAX LONG_MAX
++#  define PY_SCO_TIME_MIN LONG_MIN
+ #else
+-#  error "unsupported time_t size"
++#  error "unsupported sco_time64 size"
+ #endif
+ 
+-#if PY_TIME_T_MAX + PY_TIME_T_MIN != -1
+-#  error "time_t is not a two's complement integer type"
++#if PY_SCO_TIME_MAX + PY_SCO_TIME_MIN != -1
++#  error "sco_time64 is not a two's complement integer type"
+ #endif
+ 
+ #if PyTime_MIN + PyTime_MAX != -1
+@@ -99,7 +99,7 @@
+ pytime_time_t_overflow(void)
+ {
+     PyErr_SetString(PyExc_OverflowError,
+-                    "timestamp out of range for platform time_t");
++                    "timestamp out of range for platform sco_time64");
+ }
+ 
+ 
+@@ -201,15 +201,15 @@
+ }
+ 
+ 
+-time_t
++sco_time64
+ _PyLong_AsTime_t(PyObject *obj)
+ {
+-#if SIZEOF_TIME_T == SIZEOF_LONG_LONG
++#if SIZEOF_LONG_LONG == SIZEOF_LONG_LONG
+     long long val = PyLong_AsLongLong(obj);
+-#elif SIZEOF_TIME_T <= SIZEOF_LONG
++#elif SIZEOF_LONG_LONG <= SIZEOF_LONG
+     long val = PyLong_AsLong(obj);
+ #else
+-#   error "unsupported time_t size"
++#   error "unsupported sco_time64 size"
+ #endif
+     if (val == -1 && PyErr_Occurred()) {
+         if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+@@ -217,42 +217,54 @@
+         }
+         return -1;
+     }
+-    return (time_t)val;
++    return (sco_time64)val;
+ }
+ 
+ 
+ PyObject *
+-_PyLong_FromTime_t(time_t t)
++_PyLong_FromTime_t(sco_time64 t)
+ {
+-#if SIZEOF_TIME_T == SIZEOF_LONG_LONG
++#if SIZEOF_LONG_LONG == SIZEOF_LONG_LONG
+     return PyLong_FromLongLong((long long)t);
+-#elif SIZEOF_TIME_T <= SIZEOF_LONG
++#elif SIZEOF_LONG_LONG <= SIZEOF_LONG
+     return PyLong_FromLong((long)t);
+ #else
+-#   error "unsupported time_t size"
++#   error "unsupported sco_time64 size"
+ #endif
+ }
+ 
+ 
+-// Convert PyTime_t to time_t.
++// Convert PyTime_t to sco_time64.
+ // Return 0 on success. Return -1 and clamp the value on overflow.
+ static int
+-_PyTime_AsTime_t(PyTime_t t, time_t *t2)
++_PyTime_AsTime_t(PyTime_t t, sco_time64 *t2)
+ {
+-#if SIZEOF_TIME_T < _SIZEOF_PYTIME_T
+-    if ((PyTime_t)PY_TIME_T_MAX < t) {
+-        *t2 = PY_TIME_T_MAX;
++#if SIZEOF_LONG_LONG < _SIZEOF_PYTIME_T
++    if ((PyTime_t)PY_SCO_TIME_MAX < t) {
++        *t2 = PY_SCO_TIME_MAX;
+         return -1;
+     }
+-    if (t < (PyTime_t)PY_TIME_T_MIN) {
+-        *t2 = PY_TIME_T_MIN;
++    if (t < (PyTime_t)PY_SCO_TIME_MIN) {
++        *t2 = PY_SCO_TIME_MIN;
+         return -1;
+     }
+ #endif
+-    *t2 = (time_t)t;
++    *t2 = (sco_time64)t;
+     return 0;
+ }
+ 
++/* the same for the system's own time_t, in a struct timeval or timespec */
++static int
++sco_as_time_t(PyTime_t t, time_t *t2)
++{
++    if (t == (time_t)t) {
++        *t2 = (time_t)t;
++        return 0;
++    }
++    *t2 = t < 0 ? INT_MIN : INT_MAX;
++    return -1;
++}
++
+ 
+ #ifdef MS_WINDOWS
+ // Convert PyTime_t to long.
+@@ -315,7 +327,7 @@
+ 
+ 
+ static int
+-pytime_double_to_denominator(double d, time_t *sec, long *numerator,
++pytime_double_to_denominator(double d, sco_time64 *sec, long *numerator,
+                              long idenominator, _PyTime_round_t round)
+ {
+     double denominator = (double)idenominator;
+@@ -338,24 +350,24 @@
+     assert(0.0 <= floatpart && floatpart < denominator);
+ 
+     /*
+-       Conversion of an out-of-range value to time_t gives undefined behaviour
++       Conversion of an out-of-range value to sco_time64 gives undefined behaviour
+        (C99 §6.3.1.4p1), so we must guard against it. However, checking that
+        `intpart` is in range is delicate: the obvious expression `intpart <=
+-       PY_TIME_T_MAX` will first convert the value `PY_TIME_T_MAX` to a double,
++       PY_SCO_TIME_MAX` will first convert the value `PY_SCO_TIME_MAX` to a double,
+        potentially changing its value and leading to us failing to catch some
+        UB-inducing values. The code below works correctly under the mild
+-       assumption that time_t is a two's complement integer type with no trap
+-       representation, and that `PY_TIME_T_MIN` is within the representable
++       assumption that sco_time64 is a two's complement integer type with no trap
++       representation, and that `PY_SCO_TIME_MIN` is within the representable
+        range of a C double.
+ 
+        Note: we want the `if` condition below to be true for NaNs; therefore,
+        resist any temptation to simplify by applying De Morgan's laws.
+     */
+-    if (!((double)PY_TIME_T_MIN <= intpart && intpart < -(double)PY_TIME_T_MIN)) {
++    if (!((double)PY_SCO_TIME_MIN <= intpart && intpart < -(double)PY_SCO_TIME_MIN)) {
+         pytime_time_t_overflow();
+         return -1;
+     }
+-    *sec = (time_t)intpart;
++    *sec = (sco_time64)intpart;
+     *numerator = (long)floatpart;
+     assert(0 <= *numerator && *numerator < idenominator);
+     return 0;
+@@ -363,7 +375,7 @@
+ 
+ 
+ static int
+-pytime_object_to_denominator(PyObject *obj, time_t *sec, long *numerator,
++pytime_object_to_denominator(PyObject *obj, sco_time64 *sec, long *numerator,
+                              long denominator, _PyTime_round_t round)
+ {
+     assert(denominator >= 1);
+@@ -381,7 +393,7 @@
+     else {
+         *sec = _PyLong_AsTime_t(obj);
+         *numerator = 0;
+-        if (*sec == (time_t)-1 && PyErr_Occurred()) {
++        if (*sec == (sco_time64)-1 && PyErr_Occurred()) {
+             if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                 PyErr_Format(PyExc_TypeError,
+                              "argument must be int or float, not %T", obj);
+@@ -394,7 +406,7 @@
+ 
+ 
+ int
+-_PyTime_ObjectToTime_t(PyObject *obj, time_t *sec, _PyTime_round_t round)
++_PyTime_ObjectToTime_t(PyObject *obj, sco_time64 *sec, _PyTime_round_t round)
+ {
+     if (PyFloat_Check(obj)) {
+         double intpart;
+@@ -411,16 +423,16 @@
+         (void)modf(d, &intpart);
+ 
+         /* See comments in pytime_double_to_denominator */
+-        if (!((double)PY_TIME_T_MIN <= intpart && intpart < -(double)PY_TIME_T_MIN)) {
++        if (!((double)PY_SCO_TIME_MIN <= intpart && intpart < -(double)PY_SCO_TIME_MIN)) {
+             pytime_time_t_overflow();
+             return -1;
+         }
+-        *sec = (time_t)intpart;
++        *sec = (sco_time64)intpart;
+         return 0;
+     }
+     else {
+         *sec = _PyLong_AsTime_t(obj);
+-        if (*sec == (time_t)-1 && PyErr_Occurred()) {
++        if (*sec == (sco_time64)-1 && PyErr_Occurred()) {
+             return -1;
+         }
+         return 0;
+@@ -429,7 +441,7 @@
+ 
+ 
+ int
+-_PyTime_ObjectToTimespec(PyObject *obj, time_t *sec, long *nsec,
++_PyTime_ObjectToTimespec(PyObject *obj, sco_time64 *sec, long *nsec,
+                          _PyTime_round_t round)
+ {
+     return pytime_object_to_denominator(obj, sec, nsec, SEC_TO_NS, round);
+@@ -437,7 +449,7 @@
+ 
+ 
+ int
+-_PyTime_ObjectToTimeval(PyObject *obj, time_t *sec, long *usec,
++_PyTime_ObjectToTimeval(PyObject *obj, sco_time64 *sec, long *usec,
+                         _PyTime_round_t round)
+ {
+     return pytime_object_to_denominator(obj, sec, usec, SEC_TO_US, round);
+@@ -815,7 +827,7 @@
+     // On Windows, timeval.tv_sec type is long
+     res2 = _PyTime_AsCLong(tv_sec, &tv->tv_sec);
+ #else
+-    res2 = _PyTime_AsTime_t(tv_sec, &tv->tv_sec);
++    res2 = sco_as_time_t(tv_sec, &tv->tv_sec);
+ #endif
+     if (res2 < 0) {
+         tv_usec = 0;
+@@ -845,7 +857,7 @@
+ 
+ 
+ int
+-_PyTime_AsTimevalTime_t(PyTime_t t, time_t *p_secs, int *us,
++_PyTime_AsTimevalTime_t(PyTime_t t, sco_time64 *p_secs, int *us,
+                         _PyTime_round_t round)
+ {
+     PyTime_t secs;
+@@ -869,7 +881,7 @@
+     PyTime_t tv_sec, tv_nsec;
+     int res = pytime_divmod(ns, SEC_TO_NS, &tv_sec, &tv_nsec);
+ 
+-    int res2 = _PyTime_AsTime_t(tv_sec, &ts->tv_sec);
++    int res2 = sco_as_time_t(tv_sec, &ts->tv_sec);
+     if (res2 < 0) {
+         tv_nsec = 0;
+     }
+@@ -1270,7 +1282,7 @@
+ 
+ 
+ int
+-_PyTime_localtime(time_t t, struct tm *tm)
++_PyTime_localtime(sco_time64 t, struct tm *tm)
+ {
+ #ifdef MS_WINDOWS
+     int error;
+@@ -1284,7 +1296,7 @@
+     return 0;
+ #else /* !MS_WINDOWS */
+ 
+-#if defined(_AIX) && (SIZEOF_TIME_T < 8)
++#if defined(_AIX) && (SIZEOF_LONG_LONG < 8)
+     /* bpo-34373: AIX does not return NULL if t is too small or too large */
+     if (t < -2145916800 /* 1902-01-01 */
+        || t > 2145916800 /* 2038-01-01 */) {
+@@ -1296,7 +1308,7 @@
+ #endif
+ 
+     errno = 0;
+-    if (localtime_r(&t, tm) == NULL) {
++    if (sco_py_localtime(&t, tm) == NULL) {
+         if (errno == 0) {
+             errno = EINVAL;
+         }
+@@ -1309,7 +1321,7 @@
+ 
+ 
+ int
+-_PyTime_gmtime(time_t t, struct tm *tm)
++_PyTime_gmtime(sco_time64 t, struct tm *tm)
+ {
+ #ifdef MS_WINDOWS
+     int error;
+@@ -1322,7 +1334,7 @@
+     }
+     return 0;
+ #else /* !MS_WINDOWS */
+-    if (gmtime_r(&t, tm) == NULL) {
++    if (sco_py_gmtime(&t, tm) == NULL) {
+ #ifdef EINVAL
+         if (errno == 0) {
+             errno = EINVAL;
+--- a/Python/sysmodule.c
++++ b/Python/sysmodule.c
+@@ -2717,7 +2717,7 @@
+     char filename[100];
+     pid_t pid = getpid();
+     // Use nofollow flag to prevent symlink attacks.
+-    int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW;
++    int flags = O_WRONLY | O_CREAT | O_APPEND;
+ #ifdef O_CLOEXEC
+     flags |= O_CLOEXEC;
+ #endif
+--- a/configure
++++ b/configure
+@@ -4140,6 +4140,9 @@
+ 	*-*-darwin*)
+ 		ac_sys_system=Darwin
+ 		;;
++	*-*-sco3.2v5*)
++	    ac_sys_system=SCO_SV
++	    ;;
+ 	*-*-vxworks*)
+ 	    ac_sys_system=VxWorks
+ 	    ;;
+@@ -4155,6 +4158,7 @@
+ 		as_fn_error $? "cross build not supported for $host" "$LINENO" 5
+ 	esac
+ 	ac_sys_release=
++	case $host in *-*-sco3.2v5*) ac_sys_release=3.2;; esac
+     else
+ 	ac_sys_system=`uname -s`
+ 	if test "$ac_sys_system" = "AIX" \
+@@ -4644,6 +4648,9 @@
+ 			_host_ident=$host_cpu
+ 		esac
+ 		;;
++	*-*-sco3.2v5*)
++		_host_ident=i386
++		;;
+ 	*-*-vxworks*)
+ 		_host_ident=$host_cpu
+ 		;;
+@@ -4712,7 +4719,7 @@
+     define_xopen_source=no;;
+   # On OpenServer 5, u_short is never defined with _XOPEN_SOURCE,
+   # but used in struct sockaddr.sa_family. Reported by Tim Rice.
+-  SCO_SV/3.2)
++  SCO_SV/*)
+     define_xopen_source=no;;
+   # On MacOS X 10.2, a bug in ncurses.h means that it craps out if
+   # _XOPEN_EXTENDED_SOURCE is defined. Apparently, this is fixed in 10.3, which
+@@ -7207,6 +7214,8 @@
+     MULTIARCH="" ;; #(
+   FreeBSD*) :
+     MULTIARCH="" ;; #(
++  SCO_SV*) :
++    MULTIARCH="" ;; #(
+   *) :
+     MULTIARCH=$($CC --print-multiarch 2>/dev/null)
+  ;;
+@@ -9706,7 +9715,7 @@
+ 	esac
+ 
+ 	case $ac_sys_system in
+-	    SCO_SV*) OPT="$OPT -m486 -DSCO5"
++	    SCO_SV*) OPT="$OPT -DSCO5"
+ 	    ;;
+         esac
+ 	;;
+@@ -10252,7 +10261,7 @@
+ if test "x$ac_cv_gcc_compat" = xyes
+ then :
+ 
+-    CFLAGS_NODIST="$CFLAGS_NODIST -std=c11"
++    CFLAGS_NODIST="$CFLAGS_NODIST -std=gnu11"
+ 
+ 
+ 
+@@ -10792,7 +10801,7 @@
+ 
+     case $ac_sys_system in
+ 	SCO_SV*)
+-	    BASECFLAGS="$BASECFLAGS -m486 -DSCO5"
++	    BASECFLAGS="$BASECFLAGS -DSCO5"
+ 	    ;;
+ 
+     Darwin*)
+@@ -13835,8 +13844,8 @@
+ 			LDCXXSHARED='$(CXX) -G'
+ 		fi;;
+ 	SCO_SV*)
+-		LDSHARED='$(CC) -Wl,-G,-Bexport'
+-		LDCXXSHARED='$(CXX) -Wl,-G,-Bexport';;
++		LDSHARED='$(CC) -shared'
++		LDCXXSHARED='$(CXX) -shared';;
+ 	WASI*)
+ 		if test "x$enable_wasm_dynamic_linking" = xyes
+ then :
+@@ -13950,7 +13959,7 @@
+ 		fi
+ 		;;
+ 	OpenUNIX*|UnixWare*) LINKFORSHARED="-Wl,-Bexport";;
+-	SCO_SV*) LINKFORSHARED="-Wl,-Bexport";;
++	SCO_SV*) LINKFORSHARED="-Wl,-E";;
+ 	ReliantUNIX*) LINKFORSHARED="-W1 -Blargedynsym";;
+ 	FreeBSD*|NetBSD*|OpenBSD*|DragonFly*)
+ 		if [ "`$CC -dM -E - </dev/null | grep __ELF__`" != "" ]
+--- a/pyconfig.h.in
++++ b/pyconfig.h.in
+@@ -2113,5 +2113,9 @@
+ #define STRICT_SYSV_CURSES /* Don't use ncurses extensions */
+ #endif
+ 
++#ifdef SCO5
++#include "sco_python.h"
++#endif
++
+ #endif /*Py_PYCONFIG_H*/
+ 
