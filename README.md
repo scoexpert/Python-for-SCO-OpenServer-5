@@ -10,6 +10,8 @@ This is Python 3.14.11, packaged by SCO Expert and tested on OpenServer 5.0.5, 5
 
 You need about 80 MB of free disk space to install it, and about 45 MB afterwards. Install [our entropy package](https://github.com/scoexpert/entropyd-for-SCO-OpenServer-5) first: HTTPS and `pip` need good random numbers, and OpenServer has no source of its own.
 
+On 5.0.5 and 5.0.6 you also need SCO's [OSS646C supplement](https://ftp.scoexpert.com/openserver5/oss646c/), which brings newer system libraries. 5.0.7 already has them. OpenServer 5.0.5 has no `gunzip` either, so install [our gzip](https://github.com/scoexpert/Gzip-1.13-for-SCO-OpenServer-5) there, or unpack the download on another machine. [The guide to 5.0.5](https://scoexpert.com/guides/openssh-sco-openserver-5-0-5/) has the full order.
+
 An older Python can stay where it is. This one is called `python3.14`, and it only takes the name `python3` if nothing else has it.
 
 ## Install
