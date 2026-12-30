@@ -13,6 +13,21 @@ def numbers():
     import math
     assert math.fma(0.1, 10, -1) == 5.551115123125783e-17 and math.nextafter(1, 2) == 1.0000000000000002 and math.ldexp(1, -1074) == 5e-324 and math.erf(0.5) == 0.5204998778130465
 
+def angles():
+    "sin, cos and tan of large angles, in Python and in its SQLite"
+    import math, cmath, sqlite3
+    db = sqlite3.connect(':memory:')
+    for x, s, c, t in (
+        (150.0, -0.7148764296291646, 0.6992508064783751, -1.0223462354365875),
+        (-150.0, 0.7148764296291646, 0.6992508064783751, 1.0223462354365875),
+        (745.0, -0.42823715115227945, -0.9036663888697973, 0.47388854606827807),
+        (1000.0, 0.8268795405320025, 0.5623790762907029, 1.4703241557027185),
+        (1000000.0, -0.34999350217129294, 0.9367521275331447, -0.373624453987599),
+        (2147483647.0, -0.7249165551445564, -0.6888366918779438, 1.0523779637351338),
+        (1e+22, -0.8522008497671888, 0.523214785395139, -1.6287782256068988)):
+        for a, b in ((math.sin(x), s), (math.cos(x), c), (math.tan(x), t), (cmath.exp(1j * x).real, c), (db.execute('select cos(?)', (x,)).fetchone()[0], c)):
+            assert abs(a - b) <= 1e-12 * abs(b), (x, a, b)
+
 def dates():
     "dates after 2038 and before 1970, and every form of strftime"
     import datetime as d

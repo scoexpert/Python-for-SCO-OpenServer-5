@@ -64,10 +64,10 @@ for SCO's own libsocket, libm and libc.
    First build the same version for Linux: the cross build runs it.
 
    patch -p1 < python-3.14.11-sco.patch
-   Copy sco_python.c, sco_time.c, sco_math.c and include/sco-jq-time.h into
-   Python/, and include/sco_python.h into Include/. include/semaphore.h goes
-   into a directory that the compiler searches first, with the include
-   directory of the threads library after it.
+   Copy sco_python.c, sco_time.c, sco_math.c, sco_libm.c, sco_pow.c, sco_names.c
+   and include/sco-jq-time.h into Python/, and include/sco_python.h into
+   Include/. include/semaphore.h goes into a directory that the compiler
+   searches first, with the include directory of the threads library after it.
 
    CONFIG_SITE=python-src/config.site MODULE_BUILDTYPE=static
    ./configure --host=HOST --build=x86_64-linux-gnu

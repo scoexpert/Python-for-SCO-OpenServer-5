@@ -5,7 +5,9 @@ How Python 3.14.11 was built for SCO OpenServer 5
   fsu-pthreads-3.14-*.patch     the changes to the threads library: apply 1, 2, 3
   python-src/                   what OpenServer lacks or gets wrong: named
                                 semaphores, shared memory, random numbers from
-                                the entropy daemon, dates after 2038, fma()
+                                the entropy daemon, dates after 2038, and
+                                fma(), sin(), cos(), tan() and pow() from musl
+                                (licence: MUSL.txt)
   build.txt                     sources, checksums and settings of every part
   python-src/sco_test.py        our tests, one for each thing that was wrong
   python-src/testfix.py         the changes to Python's own tests, with the

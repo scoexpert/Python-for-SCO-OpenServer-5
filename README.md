@@ -2,7 +2,7 @@
 
 The current Python, complete, on OpenServer. Read the files your SCO programs write, turn them into spreadsheets, call web services, send mail, or replace a shell script that has grown too long.
 
-This is Python 3.14.11, packaged by SCO Expert and tested on OpenServer 5.0.5, 5.0.6 and 5.0.7. HTTPS, SQLite, compression, threads and `pip` are all included.
+This is Python 3.14.11 (package 3.14.11a), packaged by SCO Expert and tested on OpenServer 5.0.5, 5.0.6 and 5.0.7. HTTPS, SQLite, compression, threads and `pip` are all included.
 
 **[Download Python 3.14.11](https://github.com/scoexpert/Python-for-SCO-OpenServer-5/releases/latest)** · [More SCO OpenServer 5 binaries](https://scoexpert.com/guides/sco-openserver-5-binaries/)
 
@@ -16,17 +16,19 @@ An older Python can stay where it is. This one is called `python3.14`, and it on
 
 ## Install
 
+Our 3.14.11 package is updated by the same commands. Modules you installed with `pip`, and your virtual environments, stay as they are.
+
 As root, in an empty directory on the SCO machine, download the package with [our curl](https://github.com/scoexpert/curl-for-SCO-OpenServer-5):
 
 ```sh
-/usr/local/bin/curl -LO https://github.com/scoexpert/Python-for-SCO-OpenServer-5/releases/download/v3.14.11/python-3.14.11-vols.tar.gz
+/usr/local/bin/curl -LO https://github.com/scoexpert/Python-for-SCO-OpenServer-5/releases/download/v3.14.11a/python-3.14.11a-vols.tar.gz
 ```
 
 Or download it on another machine and copy it over. Then, in the same directory:
 
 ```sh
-gunzip -c python-3.14.11-vols.tar.gz | tar xf -
-/etc/custom -i -z `pwd`/python-3.14.11-vols -p Scoexpert:PYTHON314
+gunzip -c python-3.14.11a-vols.tar.gz | tar xf -
+/etc/custom -i -z `pwd`/python-3.14.11a-vols -p Scoexpert:PYTHON314
 /etc/custom -v strict -p Scoexpert:PYTHON314
 /usr/local/bin/python3.14 --version
 ```
@@ -100,6 +102,10 @@ python3.14 -m http.server 8000
 ```
 
 Then open `http://your-sco-machine:8000`. Anyone on your network can read that directory until you stop it with Ctrl-C or Delete.
+
+## What 3.14.11a corrects
+
+Our first 3.14.11 package gave `math.sin`, `math.cos` and `math.tan` the wrong sign for about a quarter of the angles above 100 radians, in `cmath` and in Python's SQLite too. The fault is in OpenServer's own maths library, so this package brings its own versions of them, and of powers.
 
 ## Good to know
 

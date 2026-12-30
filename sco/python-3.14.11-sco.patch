@@ -217,13 +217,16 @@
  
 --- a/Makefile.pre.in
 +++ b/Makefile.pre.in
-@@ -490,6 +490,9 @@
+@@ -490,6 +490,12 @@
  		Python/pystate.o \
  		Python/pythonrun.o \
  		Python/pytime.o \
 +		Python/sco_python.o \
 +		Python/sco_time.o \
 +		Python/sco_math.o \
++		Python/sco_libm.o \
++		Python/sco_pow.o \
++		Python/sco_names.o \
  		Python/qsbr.o \
  		Python/bootstrap_hash.o \
  		Python/specialize.o \
